@@ -32,7 +32,7 @@ pub struct SplitResult {
     pub other_path: String,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Artifact {
     pub file: String,
     pub sha256: String,
@@ -41,7 +41,7 @@ pub struct Artifact {
     pub url: String,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct IODesc {
     pub name: String,
     #[serde(default)]
@@ -52,7 +52,7 @@ pub struct IODesc {
     pub shape: Vec<String>,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct ModelManifest {
     pub name: String,
     #[serde(default)]

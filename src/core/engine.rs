@@ -23,32 +23,13 @@ use ort::{
     },
     value::{TensorRef, Value},
 };
-use std::{
-    path::PathBuf,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Mutex,
-    },
-    time::Instant,
-};
+use std::{num::NonZeroUsize, path::PathBuf, sync::Mutex, time::Instant};
 
-static SESSION: OnceCell<Mutex<Session>> = OnceCell::new();
-static MANIFEST: OnceCell<ModelManifest> = OnceCell::new();
+static ENGINE: OnceCell<LoadedEngine<EngineState>> = OnceCell::new();
+static AVAILABLE_THREADS: OnceCell<NonZeroUsize> = OnceCell::new();
 static ORT_INIT: OnceCell<()> = OnceCell::new();
 #[cfg(not(feature = "engine-mock"))]
-static ENGINE_IO_SPEC: OnceCell<EngineIoSpec> = OnceCell::new();
-#[cfg(not(feature = "engine-mock"))]
-static ENGINE_PERF: OnceCell<EnginePerfConfig> = OnceCell::new();
-#[cfg(not(feature = "engine-mock"))]
-static INPUT_SCRATCH: OnceCell<Mutex<InferenceScratch>> = OnceCell::new();
-#[cfg(not(feature = "engine-mock"))]
-static ISTFT_SCRATCH: OnceCell<Mutex<IstftBatchWorkspace>> = OnceCell::new();
-#[cfg(not(feature = "engine-mock"))]
 static PRELOAD_PROBE_INPUT: OnceCell<(Vec<f32>, Vec<f32>)> = OnceCell::new();
-#[cfg(not(feature = "engine-mock"))]
-static ENGINE_CONTEXT: OnceCell<EngineContext> = OnceCell::new();
-#[cfg(not(feature = "engine-mock"))]
-static RUNTIME_EP_FALLBACK_USED: AtomicBool = AtomicBool::new(false);
 
 pub(crate) const DEMUCS_T: usize = 343_980;
 const DEMUCS_F: usize = 2048;
@@ -56,11 +37,101 @@ const DEMUCS_FRAMES: usize = 336;
 const DEMUCS_NFFT: usize = 4096;
 const DEMUCS_HOP: usize = 1024;
 
-#[cfg(not(feature = "engine-mock"))]
-struct EngineContext {
+#[derive(Clone, PartialEq, Eq)]
+struct EngineIdentity {
     model_path: PathBuf,
-    num_threads: usize,
-    selected_kind: ep::EpKind,
+    manifest: ModelManifest,
+    config: EngineConfig,
+}
+
+impl EngineIdentity {
+    fn from_handle(h: &ModelHandle) -> Result<Self> {
+        Ok(Self {
+            // CPU fallback must reopen the same path even if the caller changes
+            // the working directory after the engine has been initialized.
+            model_path: std::path::absolute(&h.local_path)?,
+            manifest: h.manifest.clone(),
+            config: EngineConfig::from_env()?,
+        })
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct EngineConfig {
+    providers: ep::ProviderOptions,
+    available_threads: NonZeroUsize,
+    intra_threads: Option<usize>,
+    inter_threads: usize,
+    parallel_execution: bool,
+}
+
+impl EngineConfig {
+    fn from_env() -> Result<Self> {
+        Ok(Self {
+            providers: ep::ProviderOptions::from_env()?,
+            // Discover defaults once so callers with different thread affinity
+            // still agree on the process's default configuration.
+            available_threads: *AVAILABLE_THREADS.get_or_init(|| {
+                std::thread::available_parallelism()
+                    .unwrap_or_else(|_| NonZeroUsize::new(4).unwrap())
+            }),
+            intra_threads: parse_env_usize("STEMMER_ORT_INTRA_THREADS"),
+            inter_threads: parse_env_usize("STEMMER_ORT_INTER_THREADS").unwrap_or(1),
+            parallel_execution: parse_env_bool("STEMMER_ORT_PARALLEL").unwrap_or(false),
+        })
+    }
+
+    fn xnnpack_threads(&self) -> NonZeroUsize {
+        self.intra_threads
+            .and_then(NonZeroUsize::new)
+            .unwrap_or(self.available_threads)
+    }
+}
+
+struct LoadedEngine<T> {
+    identity: EngineIdentity,
+    state: T,
+}
+
+fn preload_in<T>(
+    slot: &OnceCell<LoadedEngine<T>>,
+    requested: EngineIdentity,
+    build: impl FnOnce(&EngineIdentity) -> Result<T>,
+) -> Result<()> {
+    let engine = slot.get_or_try_init::<_, StemError>(|| {
+        let state = build(&requested)?;
+        Ok(LoadedEngine {
+            identity: requested.clone(),
+            state,
+        })
+    })?;
+
+    if requested != engine.identity {
+        return Err(anyhow!(
+            "Engine already initialized with a different model or execution configuration; start a new process to switch"
+        )
+        .into());
+    }
+    Ok(())
+}
+
+#[cfg(not(feature = "engine-mock"))]
+struct EngineState {
+    runtime: Mutex<SessionState>,
+    input_scratch: Mutex<InferenceScratch>,
+    istft_scratch: Mutex<IstftBatchWorkspace>,
+    perf_enabled: bool,
+}
+
+#[cfg(feature = "engine-mock")]
+type EngineState = ();
+
+#[cfg(not(feature = "engine-mock"))]
+struct SessionState {
+    session: Session,
+    kind: ep::EpKind,
+    io_spec: EngineIoSpec,
+    fallback_attempted: bool,
 }
 
 #[cfg(not(feature = "engine-mock"))]
@@ -84,12 +155,6 @@ struct OrtThreading {
 #[derive(Clone, Copy)]
 struct EngineIoSpec {
     use_positional_inputs: bool,
-}
-
-#[cfg(not(feature = "engine-mock"))]
-#[derive(Clone, Copy)]
-struct EnginePerfConfig {
-    enabled: bool,
 }
 
 #[cfg(not(feature = "engine-mock"))]
@@ -129,7 +194,6 @@ impl InferenceScratch {
     }
 }
 
-#[cfg(not(feature = "engine-mock"))]
 fn parse_env_usize(name: &str) -> Option<usize> {
     let raw = std::env::var(name).ok()?;
     let parsed = raw.parse::<usize>().ok()?;
@@ -140,7 +204,6 @@ fn parse_env_usize(name: &str) -> Option<usize> {
     }
 }
 
-#[cfg(not(feature = "engine-mock"))]
 fn parse_env_bool(name: &str) -> Option<bool> {
     let raw = std::env::var(name).ok()?;
     match raw.trim().to_ascii_lowercase().as_str() {
@@ -148,44 +211,6 @@ fn parse_env_bool(name: &str) -> Option<bool> {
         "0" | "false" | "no" | "off" => Some(false),
         _ => None,
     }
-}
-
-#[cfg(not(feature = "engine-mock"))]
-fn apply_thread_overrides(mut cfg: OrtThreading) -> OrtThreading {
-    if let Some(intra) = parse_env_usize("STEMMER_ORT_INTRA_THREADS") {
-        cfg.intra_threads = intra;
-    }
-    if let Some(inter) = parse_env_usize("STEMMER_ORT_INTER_THREADS") {
-        cfg.inter_threads = inter;
-    }
-    if let Some(parallel) = parse_env_bool("STEMMER_ORT_PARALLEL") {
-        cfg.parallel_execution = parallel;
-    }
-    cfg
-}
-
-#[cfg(not(feature = "engine-mock"))]
-fn perf_config() -> &'static EnginePerfConfig {
-    ENGINE_PERF.get_or_init(|| EnginePerfConfig {
-        enabled: std::env::var("STEMMER_PERF").is_ok(),
-    })
-}
-
-#[cfg(not(feature = "engine-mock"))]
-fn input_scratch() -> &'static Mutex<InferenceScratch> {
-    INPUT_SCRATCH.get_or_init(|| Mutex::new(InferenceScratch::with_demucs_capacity()))
-}
-
-#[cfg(not(feature = "engine-mock"))]
-fn istft_scratch() -> &'static Mutex<IstftBatchWorkspace> {
-    ISTFT_SCRATCH.get_or_init(|| Mutex::new(IstftBatchWorkspace::default()))
-}
-
-#[cfg(not(feature = "engine-mock"))]
-fn io_spec() -> &'static EngineIoSpec {
-    ENGINE_IO_SPEC
-        .get()
-        .expect("engine::preload() must initialize input binding")
 }
 
 #[cfg(not(feature = "engine-mock"))]
@@ -236,40 +261,23 @@ fn log_window_perf(perf: &WindowPerf) {
 }
 
 #[cfg(not(feature = "engine-mock"))]
-fn cpu_threading(num_threads: usize) -> OrtThreading {
-    let base = OrtThreading {
-        intra_threads: num_threads.max(1),
-        inter_threads: 1,
-        parallel_execution: false,
-    };
-    apply_thread_overrides(base)
+fn ep_threading(kind: ep::EpKind, config: &EngineConfig) -> OrtThreading {
+    let num_threads = config.available_threads.get();
+    let intra_threads = config.intra_threads.unwrap_or(match kind {
+        ep::EpKind::Cuda | ep::EpKind::CoreML | ep::EpKind::DirectML => num_threads.min(4),
+        ep::EpKind::OneDNN | ep::EpKind::Cpu => num_threads,
+        ep::EpKind::Xnnpack => 1,
+    });
+    OrtThreading {
+        intra_threads,
+        inter_threads: config.inter_threads,
+        parallel_execution: config.parallel_execution,
+    }
 }
 
 #[cfg(not(feature = "engine-mock"))]
-fn ep_threading(kind: ep::EpKind, num_threads: usize) -> OrtThreading {
-    let base = match kind {
-        ep::EpKind::Cuda | ep::EpKind::CoreML | ep::EpKind::DirectML => OrtThreading {
-            intra_threads: num_threads.clamp(1, 4),
-            inter_threads: 1,
-            parallel_execution: false,
-        },
-        ep::EpKind::OneDNN | ep::EpKind::Cpu => OrtThreading {
-            intra_threads: num_threads.max(1),
-            inter_threads: 1,
-            parallel_execution: false,
-        },
-        ep::EpKind::Xnnpack => OrtThreading {
-            intra_threads: 1,
-            inter_threads: 1,
-            parallel_execution: false,
-        },
-    };
-    apply_thread_overrides(base)
-}
-
-#[cfg(not(feature = "engine-mock"))]
-fn commit_cpu_session(model_path: &std::path::Path, num_threads: usize) -> Result<Session> {
-    let threading = cpu_threading(num_threads);
+fn commit_cpu_session(model_path: &std::path::Path, config: &EngineConfig) -> Result<Session> {
+    let threading = ep_threading(ep::EpKind::Cpu, config);
 
     if std::env::var("DEBUG_STEMS").is_ok() {
         eprintln!(
@@ -289,11 +297,11 @@ fn commit_cpu_session(model_path: &std::path::Path, num_threads: usize) -> Resul
 #[cfg(not(feature = "engine-mock"))]
 fn commit_ep_session(
     model_path: &std::path::Path,
-    num_threads: usize,
+    config: &EngineConfig,
     kind: ep::EpKind,
     provider: ort::execution_providers::ExecutionProviderDispatch,
 ) -> Result<Session> {
-    let threading = ep_threading(kind, num_threads);
+    let threading = ep_threading(kind, config);
 
     if std::env::var("DEBUG_STEMS").is_ok() {
         eprintln!(
@@ -495,37 +503,33 @@ fn run_demucs_raw_with_session(
 
 #[cfg(not(feature = "engine-mock"))]
 pub fn preload(h: &ModelHandle) -> Result<()> {
+    preload_in(&ENGINE, EngineIdentity::from_handle(h)?, build_engine)
+}
+
+#[cfg(not(feature = "engine-mock"))]
+fn build_engine(identity: &EngineIdentity) -> Result<EngineState> {
     ORT_INIT.get_or_try_init::<_, StemError>(|| {
         let _ = ort::init().commit();
         Ok(())
     })?;
 
-    let num_threads = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4);
-
+    let config = &identity.config;
     let selected = ep::create_best_session(
-        h.local_path.as_path(),
-        num_threads,
-        commit_cpu_session,
-        commit_ep_session,
+        &identity.model_path,
+        config.available_threads.get(),
+        &config.providers,
+        config.xnnpack_threads(),
+        |path, _| commit_cpu_session(path, config),
+        |path, _, kind, provider| commit_ep_session(path, config, kind, provider),
         probe_session_health,
     )?;
 
-    let selected_io = inspect_engine_io(&selected.session)?;
-    ENGINE_IO_SPEC.set(selected_io).ok();
-    ENGINE_PERF.set(*perf_config()).ok();
-    INPUT_SCRATCH
-        .set(Mutex::new(InferenceScratch::with_demucs_capacity()))
-        .ok();
-    ISTFT_SCRATCH
-        .set(Mutex::new(IstftBatchWorkspace::default()))
-        .ok();
+    let io_spec = inspect_engine_io(&selected.session)?;
 
     if std::env::var("DEBUG_STEMS").is_ok() {
         eprintln!(
             "ℹ️  Engine input binding: {}",
-            if selected_io.use_positional_inputs {
+            if io_spec.use_positional_inputs {
                 "positional"
             } else {
                 "named"
@@ -533,25 +537,25 @@ pub fn preload(h: &ModelHandle) -> Result<()> {
         );
     }
 
-    ENGINE_CONTEXT
-        .set(EngineContext {
-            model_path: h.local_path.clone(),
-            num_threads,
-            selected_kind: selected.kind,
-        })
-        .ok();
-    RUNTIME_EP_FALLBACK_USED.store(false, Ordering::Relaxed);
-
-    SESSION.set(Mutex::new(selected.session)).ok();
-    MANIFEST.set(h.manifest.clone()).ok();
-    Ok(())
+    Ok(EngineState {
+        runtime: Mutex::new(SessionState {
+            session: selected.session,
+            kind: selected.kind,
+            io_spec,
+            fallback_attempted: false,
+        }),
+        input_scratch: Mutex::new(InferenceScratch::with_demucs_capacity()),
+        istft_scratch: Mutex::new(IstftBatchWorkspace::default()),
+        perf_enabled: std::env::var("STEMMER_PERF").is_ok(),
+    })
 }
 
-#[cfg(not(feature = "engine-mock"))]
 pub fn manifest() -> &'static ModelManifest {
-    MANIFEST
+    &ENGINE
         .get()
         .expect("engine::preload() must be called once before using the engine")
+        .identity
+        .manifest
 }
 
 #[cfg(not(feature = "engine-mock"))]
@@ -636,16 +640,6 @@ fn probe_session_health(session: &mut Session) -> Result<()> {
 }
 
 #[cfg(not(feature = "engine-mock"))]
-fn is_forced_non_cpu_ep() -> bool {
-    let Ok(value) = std::env::var("STEMMER_EP_FORCE") else {
-        return false;
-    };
-
-    let v = value.trim().to_ascii_lowercase();
-    !v.is_empty() && v != "cpu"
-}
-
-#[cfg(not(feature = "engine-mock"))]
 fn near_silent_error(message: &str) -> bool {
     message.contains(NEAR_SILENT_ERROR_PREFIX)
 }
@@ -678,16 +672,27 @@ pub fn run_window_demucs(left: &[f32], right: &[f32]) -> Result<Array3<f32>> {
     }
 
     let debug_enabled = std::env::var("DEBUG_STEMS").is_ok();
-    let perf_enabled = perf_config().enabled;
+    let engine = ENGINE
+        .get()
+        .ok_or_else(|| anyhow!("engine::preload() must be called before inference"))?;
+    let mut ran_on = ep::EpKind::Cpu;
 
-    match run_window_demucs_once(left, right, debug_enabled, perf_enabled) {
+    match run_window_demucs_once(&engine.state, left, right, debug_enabled, &mut ran_on) {
         Ok(out) => Ok(out),
         Err(e) => {
             let error_text = e.to_string();
-            let forced_non_cpu_ep = is_forced_non_cpu_ep();
-            let fallback_already_used = RUNTIME_EP_FALLBACK_USED.load(Ordering::SeqCst);
+            let config = &engine.identity.config;
+            let mut runtime = engine.state.runtime.lock().expect("session poisoned");
+            // If an older GPU window failed after another caller switched to CPU,
+            // retry that window on the CPU session that is already active.
+            let fallback_already_used = ran_on == ep::EpKind::Cpu
+                || (runtime.fallback_attempted && runtime.kind != ep::EpKind::Cpu);
 
-            match runtime_fallback_decision(&error_text, forced_non_cpu_ep, fallback_already_used) {
+            match runtime_fallback_decision(
+                &error_text,
+                config.providers.forces_accelerator(),
+                fallback_already_used,
+            ) {
                 RuntimeFallbackDecision::ForcedProviderError => {
                     if debug_enabled {
                         eprintln!(
@@ -710,16 +715,12 @@ pub fn run_window_demucs(left: &[f32], right: &[f32]) -> Result<Array3<f32>> {
                 RuntimeFallbackDecision::RetryOnCpu => {}
             }
 
-            RUNTIME_EP_FALLBACK_USED.store(true, Ordering::SeqCst);
-
-            let ctx = ENGINE_CONTEXT
-                .get()
-                .ok_or_else(|| anyhow!("engine context missing for runtime fallback"))?;
-
-            if ctx.selected_kind != ep::EpKind::Cpu {
+            if runtime.kind != ep::EpKind::Cpu {
+                runtime.fallback_attempted = true;
+                let failed_provider = runtime.kind;
                 if let Err(cache_err) = ep_cache::mark_unhealthy(
-                    ctx.selected_kind.env_name(),
-                    &ctx.model_path,
+                    failed_provider.env_name(),
+                    &engine.identity.model_path,
                     &error_text,
                 ) {
                     if debug_enabled {
@@ -731,27 +732,23 @@ pub fn run_window_demucs(left: &[f32], right: &[f32]) -> Result<Array3<f32>> {
                 } else if debug_enabled {
                     eprintln!(
                         "ℹ️  Marked {} as unhealthy for this model (cached for 7 days)",
-                        ctx.selected_kind.label()
+                        failed_provider.label()
                     );
                 }
+                if debug_enabled {
+                    eprintln!(
+                        "⚠️  Runtime EP output was near-silent; switching to CPU and retrying this chunk"
+                    );
+                }
+
+                let cpu_session = commit_cpu_session(&engine.identity.model_path, config)?;
+                runtime.io_spec = inspect_engine_io(&cpu_session)?;
+                runtime.session = cpu_session;
+                runtime.kind = ep::EpKind::Cpu;
             }
+            drop(runtime);
 
-            if debug_enabled {
-                eprintln!(
-                    "⚠️  Runtime EP output was near-silent; switching to CPU and retrying this chunk"
-                );
-            }
-
-            let cpu_session = commit_cpu_session(&ctx.model_path, ctx.num_threads)?;
-            let mut session = SESSION
-                .get()
-                .expect("engine::preload first")
-                .lock()
-                .expect("session poisoned");
-            *session = cpu_session;
-            drop(session);
-
-            match run_window_demucs_once(left, right, debug_enabled, perf_enabled) {
+            match run_window_demucs_once(&engine.state, left, right, debug_enabled, &mut ran_on) {
                 Ok(out) => {
                     if debug_enabled {
                         eprintln!("✅ Runtime fallback succeeded: CPU is now active");
@@ -771,32 +768,32 @@ pub fn run_window_demucs(left: &[f32], right: &[f32]) -> Result<Array3<f32>> {
 
 #[cfg(not(feature = "engine-mock"))]
 fn run_window_demucs_once(
+    engine: &EngineState,
     left: &[f32],
     right: &[f32],
     debug_enabled: bool,
-    perf_enabled: bool,
+    ran_on: &mut ep::EpKind,
 ) -> Result<Array3<f32>> {
+    let perf_enabled = engine.perf_enabled;
     let total_start = perf_enabled.then(Instant::now);
     let mut perf = WindowPerf::default();
 
     let raw = {
-        let mut scratch = input_scratch().lock().expect("input scratch poisoned");
+        let mut scratch = engine.input_scratch.lock().expect("input scratch poisoned");
         let (t, f_bins, frames) =
             prepare_demucs_inputs(left, right, &mut scratch, perf_enabled, &mut perf)?;
 
         let lock_start = perf_enabled.then(Instant::now);
-        let mut session = SESSION
-            .get()
-            .expect("engine::preload first")
-            .lock()
-            .expect("session poisoned");
+        let mut runtime = engine.runtime.lock().expect("session poisoned");
         if let Some(start) = lock_start {
             perf.lock_wait_ns += start.elapsed().as_nanos();
         }
 
+        *ran_on = runtime.kind;
+        let io_spec = runtime.io_spec;
         let (out_time, out_freq) = run_demucs_raw_from_inputs(
-            &mut session,
-            io_spec(),
+            &mut runtime.session,
+            &io_spec,
             t,
             f_bins,
             frames,
@@ -805,7 +802,7 @@ fn run_window_demucs_once(
             perf_enabled,
             &mut perf,
         )?;
-        drop(session);
+        drop(runtime);
         drop(scratch);
 
         decode_demucs_outputs(
@@ -819,7 +816,7 @@ fn run_window_demucs_once(
         )?
     };
 
-    let out = postprocess_demucs_output(raw, left, right, debug_enabled, perf_enabled, &mut perf)?;
+    let out = postprocess_demucs_output(engine, raw, left, right, debug_enabled, &mut perf)?;
 
     if let Some(start) = total_start {
         perf.total_ns = start.elapsed().as_nanos();
@@ -831,13 +828,14 @@ fn run_window_demucs_once(
 
 #[cfg(not(feature = "engine-mock"))]
 fn postprocess_demucs_output(
+    engine: &EngineState,
     mut raw: DemucsRawOutput,
     left: &[f32],
     right: &[f32],
     debug_enabled: bool,
-    perf_enabled: bool,
     perf: &mut WindowPerf,
 ) -> Result<Array3<f32>> {
+    let perf_enabled = engine.perf_enabled;
     let t = left.len();
     let num_sources = raw.num_sources;
 
@@ -859,7 +857,7 @@ fn postprocess_demucs_output(
 
     let istft_start = perf_enabled.then(Instant::now);
     {
-        let mut istft_ws = istft_scratch().lock().expect("iSTFT scratch poisoned");
+        let mut istft_ws = engine.istft_scratch.lock().expect("iSTFT scratch poisoned");
         istft_cac_stereo_sources_add_into(
             &source_specs,
             DEMUCS_F,
@@ -899,6 +897,65 @@ fn postprocess_demucs_output(
         (num_sources, 2, t),
         raw.data_time,
     )?)
+}
+
+#[cfg(test)]
+mod preload_tests {
+    use super::*;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Barrier,
+    };
+
+    fn identity() -> EngineIdentity {
+        EngineIdentity::from_handle(&ModelHandle {
+            local_path: PathBuf::from("test-model.onnx"),
+            manifest: serde_json::from_str(
+                r#"{"name":"test","sample_rate":44100,"window":343980,"hop":171990}"#,
+            )
+            .unwrap(),
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn matching_concurrent_preloads_build_only_once() {
+        let slot = OnceCell::new();
+        let start = Barrier::new(4);
+        let builds = AtomicUsize::new(0);
+        let requested = identity();
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    start.wait();
+                    preload_in(&slot, requested.clone(), |_| {
+                        builds.fetch_add(1, Ordering::Relaxed);
+                        Ok(())
+                    })
+                    .unwrap();
+                });
+            }
+        });
+        assert_eq!(builds.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn failed_preload_can_retry_and_warm_preload_preserves_active_state() {
+        let slot = OnceCell::new();
+        let requested = identity();
+        assert!(preload_in(&slot, requested.clone(), |_| Err(anyhow!("failed").into())).is_err());
+        assert!(slot.get().is_none());
+
+        preload_in(&slot, requested.clone(), |_| Ok(Mutex::new("accelerator"))).unwrap();
+        *slot.get().unwrap().state.lock().unwrap() = "cpu fallback";
+        preload_in(&slot, requested.clone(), |_| panic!("must not rebuild")).unwrap();
+        assert_eq!(*slot.get().unwrap().state.lock().unwrap(), "cpu fallback");
+
+        let mut changed = requested;
+        changed.config.parallel_execution = !changed.config.parallel_execution;
+        assert!(preload_in(&slot, changed, |_| panic!("must not rebuild")).is_err());
+        assert_eq!(*slot.get().unwrap().state.lock().unwrap(), "cpu fallback");
+    }
 }
 
 #[cfg(not(feature = "engine-mock"))]
@@ -985,16 +1042,9 @@ mod runtime_policy_tests {
 #[cfg(feature = "engine-mock")]
 mod _engine_mock {
     use super::*;
-    use once_cell::sync::OnceCell;
-    static MANIFEST: OnceCell<ModelManifest> = OnceCell::new();
 
     pub fn preload(h: &ModelHandle) -> Result<()> {
-        MANIFEST.set(h.manifest.clone()).ok();
-        Ok(())
-    }
-
-    pub fn manifest() -> &'static ModelManifest {
-        MANIFEST.get().expect("preload first (mock)")
+        preload_in(&ENGINE, EngineIdentity::from_handle(h)?, |_| Ok(()))
     }
 
     pub fn run_window_demucs(left: &[f32], right: &[f32]) -> Result<Array3<f32>> {
@@ -1013,4 +1063,4 @@ mod _engine_mock {
 }
 
 #[cfg(feature = "engine-mock")]
-pub use _engine_mock::{manifest, preload, run_window_demucs};
+pub use _engine_mock::{preload, run_window_demucs};

@@ -67,11 +67,58 @@ impl EpKind {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct EpRequest {
     kinds: Vec<EpKind>,
     forced_kind: Option<EpKind>,
     force_cpu: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ProviderOptions {
+    request: EpRequest,
+    cache_bypass: bool,
+    #[cfg(all(feature = "coreml", target_os = "macos"))]
+    coreml: Option<CoreMlOptions>,
+}
+
+#[cfg(all(feature = "coreml", target_os = "macos"))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CoreMlOptions {
+    compute_units: CoreMLComputeUnits,
+    model_format: CoreMLModelFormat,
+    static_inputs: bool,
+    specialization: CoreMLSpecializationStrategy,
+    cache_dir: Option<std::path::PathBuf>,
+    profile_compute_plan: bool,
+}
+
+impl ProviderOptions {
+    pub(crate) fn from_env() -> Result<Self> {
+        let request = resolve_ep_request_from_env()?;
+        #[cfg(all(feature = "coreml", target_os = "macos"))]
+        let coreml = request
+            .kinds
+            .contains(&EpKind::CoreML)
+            .then(|| CoreMlOptions {
+                compute_units: coreml_compute_units(),
+                model_format: coreml_model_format(),
+                static_inputs: coreml_static_input_shapes(),
+                specialization: coreml_specialization_strategy(),
+                cache_dir: paths::coreml_cache_dir().ok(),
+                profile_compute_plan: is_debug_enabled(),
+            });
+        Ok(Self {
+            request,
+            cache_bypass: ep_cache::cache_bypass_enabled(),
+            #[cfg(all(feature = "coreml", target_os = "macos"))]
+            coreml,
+        })
+    }
+
+    pub(crate) fn forces_accelerator(&self) -> bool {
+        self.request.forced_kind.is_some()
+    }
 }
 
 #[derive(Debug)]
@@ -94,6 +141,8 @@ pub(crate) struct SelectedSession {
 pub(crate) fn create_best_session<FCpu, FEp, FProbe>(
     model_path: &Path,
     num_threads: usize,
+    options: &ProviderOptions,
+    xnnpack_threads: NonZeroUsize,
     mut build_cpu_session: FCpu,
     mut build_ep_session: FEp,
     mut probe_session: FProbe,
@@ -105,8 +154,8 @@ where
 {
     let debug_enabled = is_debug_enabled();
     ep_cache::maybe_reset_from_env()?;
-    let cache_bypass = ep_cache::cache_bypass_enabled();
-    let request = resolve_ep_request_from_env()?;
+    let cache_bypass = options.cache_bypass;
+    let request = &options.request;
 
     if request.force_cpu {
         if debug_enabled {
@@ -130,8 +179,8 @@ where
     }
 
     let mut providers: Vec<EpCandidate> = Vec::new();
-    for kind in request.kinds {
-        let cached_reason = ep_cache::is_unhealthy(kind.env_name(), model_path)?;
+    for &kind in &request.kinds {
+        let cached_reason = ep_cache::is_unhealthy(kind.env_name(), model_path, cache_bypass)?;
         if should_skip_due_to_cache(
             kind,
             request.forced_kind,
@@ -148,7 +197,7 @@ where
             continue;
         }
 
-        match try_build_execution_provider(kind) {
+        match try_build_execution_provider(kind, options, xnnpack_threads) {
             Ok(dispatch) => providers.push(EpCandidate { kind, dispatch }),
             Err(reason) => {
                 if request.forced_kind == Some(kind) {
@@ -206,7 +255,7 @@ where
             };
 
         let recently_healthy =
-            ep_cache::is_recently_healthy(candidate.kind.env_name(), model_path)?;
+            ep_cache::is_recently_healthy(candidate.kind.env_name(), model_path, cache_bypass)?;
         if recently_healthy {
             if debug_enabled {
                 eprintln!(
@@ -307,12 +356,7 @@ fn is_debug_enabled() -> bool {
     std::env::var("DEBUG_STEMS").is_ok()
 }
 
-fn parse_env_usize(name: &str) -> Option<usize> {
-    let raw = std::env::var(name).ok()?;
-    let parsed = raw.parse::<usize>().ok()?;
-    (parsed > 0).then_some(parsed)
-}
-
+#[cfg(all(feature = "coreml", target_os = "macos"))]
 fn parse_env_bool(name: &str) -> Option<bool> {
     let raw = std::env::var(name).ok()?;
     match raw.trim().to_ascii_lowercase().as_str() {
@@ -376,16 +420,6 @@ fn coreml_specialization_strategy() -> CoreMLSpecializationStrategy {
 #[cfg(all(feature = "coreml", target_os = "macos"))]
 fn coreml_static_input_shapes() -> bool {
     parse_env_bool("STEMMER_COREML_STATIC_INPUTS").unwrap_or(true)
-}
-
-fn xnnpack_threads() -> NonZeroUsize {
-    let configured = parse_env_usize("STEMMER_ORT_INTRA_THREADS").or_else(|| {
-        std::thread::available_parallelism()
-            .ok()
-            .map(|threads| threads.get())
-    });
-
-    NonZeroUsize::new(configured.unwrap_or(4)).expect("XNNPACK thread count must be non-zero")
 }
 
 fn should_skip_due_to_cache(
@@ -538,6 +572,8 @@ fn check_provider_is_usable<E: ExecutionProvider>(provider: &E) -> std::result::
 
 fn try_build_execution_provider(
     kind: EpKind,
+    _options: &ProviderOptions,
+    _xnnpack_threads: NonZeroUsize,
 ) -> std::result::Result<ExecutionProviderDispatch, String> {
     match kind {
         EpKind::Cpu => Err("CPU does not require an execution provider registration".to_string()),
@@ -560,17 +596,18 @@ fn try_build_execution_provider(
         EpKind::CoreML => {
             #[cfg(all(feature = "coreml", target_os = "macos"))]
             {
+                let options = _options.coreml.as_ref().expect("CoreML options");
                 let mut ep = CoreMLExecutionProvider::default()
-                    .with_model_format(coreml_model_format())
-                    .with_compute_units(coreml_compute_units())
-                    .with_static_input_shapes(coreml_static_input_shapes())
-                    .with_specialization_strategy(coreml_specialization_strategy());
+                    .with_model_format(options.model_format)
+                    .with_compute_units(options.compute_units)
+                    .with_static_input_shapes(options.static_inputs)
+                    .with_specialization_strategy(options.specialization);
 
-                if let Ok(cache_dir) = paths::coreml_cache_dir() {
+                if let Some(cache_dir) = &options.cache_dir {
                     ep = ep.with_model_cache_dir(cache_dir.to_string_lossy().into_owned());
                 }
 
-                if is_debug_enabled() {
+                if options.profile_compute_plan {
                     ep = ep.with_profile_compute_plan(true);
                 }
 
@@ -617,8 +654,8 @@ fn try_build_execution_provider(
         EpKind::Xnnpack => {
             #[cfg(feature = "xnnpack")]
             {
-                let ep = XNNPACKExecutionProvider::default()
-                    .with_intra_op_num_threads(xnnpack_threads());
+                let ep =
+                    XNNPACKExecutionProvider::default().with_intra_op_num_threads(_xnnpack_threads);
                 check_provider_is_usable(&ep)?;
                 return Ok(ep.build());
             }

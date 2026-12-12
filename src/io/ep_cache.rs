@@ -90,10 +90,14 @@ pub(crate) fn maybe_reset_from_env() -> Result<()> {
     maybe_reset_cache_file(&probe_cache_path, reset_enabled)
 }
 
-pub(crate) fn is_unhealthy(provider: &str, model_path: &Path) -> Result<Option<String>> {
+pub(crate) fn is_unhealthy(
+    provider: &str,
+    model_path: &Path,
+    bypass: bool,
+) -> Result<Option<String>> {
     let cache_path = ep_cache_file()?;
     let key = build_key(provider, model_path);
-    is_unhealthy_in_file(&cache_path, &key, cache_bypass_enabled())
+    is_unhealthy_in_file(&cache_path, &key, bypass)
 }
 
 pub(crate) fn mark_unhealthy(provider: &str, model_path: &Path, reason: &str) -> Result<()> {
@@ -104,10 +108,10 @@ pub(crate) fn mark_unhealthy(provider: &str, model_path: &Path, reason: &str) ->
     mark_unhealthy_in_file(&cache_path, &key, reason)
 }
 
-pub(crate) fn is_recently_healthy(provider: &str, model_path: &Path) -> Result<bool> {
+pub(crate) fn is_recently_healthy(provider: &str, model_path: &Path, bypass: bool) -> Result<bool> {
     let cache_path = ep_probe_cache_file()?;
     let key = build_key(provider, model_path);
-    is_recently_healthy_in_file(&cache_path, &key, cache_bypass_enabled())
+    is_recently_healthy_in_file(&cache_path, &key, bypass)
 }
 
 pub(crate) fn mark_healthy(provider: &str, model_path: &Path) -> Result<()> {
