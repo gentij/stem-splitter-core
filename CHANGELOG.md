@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- Stage and finalize all WAV stems before publishing them, and refuse to overwrite existing stem files.
 - Reuse the initialized engine for matching requests and reject attempts to switch models or execution settings in the same process.
 - Cache model manifests with verified artifacts so prepared models work offline. Use `prepare --refresh` to check for updates.
 - Resample input audio to the model's sample rate before splitting so exported stems retain the source's pitch and duration.
