@@ -1,6 +1,6 @@
 use crate::{
     core::{
-        audio::{create_wav_writer, read_audio, sample_to_i16, WavWriter, MAX_STEREO_WAV_FRAMES},
+        audio::{read_audio, sample_to_i16, wav_writer_for_file, WavWriter, MAX_STEREO_WAV_FRAMES},
         dsp::resample_audio,
         engine,
     },
@@ -10,13 +10,15 @@ use crate::{
     types::{ModelManifest, SplitOptions, SplitResult},
 };
 
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::{
     collections::HashMap,
     fs,
     io::ErrorKind,
     path::{Path, PathBuf},
 };
-use tempfile::{NamedTempFile, TempPath};
+use tempfile::TempPath;
 
 const STEM_NAMES: [&str; 4] = ["vocals", "drums", "bass", "other"];
 
@@ -68,6 +70,36 @@ fn build_output_paths(input_path: &str, output_dir: &Path) -> [PathBuf; 4] {
         .and_then(|s| s.to_str())
         .unwrap_or("output");
     STEM_NAMES.map(|stem| output_dir.join(format!("{file_stem}_{stem}.wav")))
+}
+
+#[cfg(windows)]
+fn extended_windows_path(path: &Path) -> PathBuf {
+    use std::ffi::OsString;
+    use std::path::{Component, Prefix};
+
+    let mut components = path.components();
+    let Some(Component::Prefix(prefix)) = components.next() else {
+        return path.to_owned();
+    };
+    let mut root = OsString::from(r"\\?\");
+    match prefix.kind() {
+        Prefix::Disk(drive) => root.push(format!("{}:\\", char::from(drive))),
+        Prefix::UNC(server, share) => {
+            root.push("UNC\\");
+            root.push(server);
+            root.push("\\");
+            root.push(share);
+            root.push("\\");
+        }
+        _ => return path.to_owned(),
+    }
+    let mut result = PathBuf::from(root);
+    for component in components {
+        if component != Component::RootDir {
+            result.push(component.as_os_str());
+        }
+    }
+    result
 }
 
 fn ensure_targets_vacant(paths: &[PathBuf]) -> Result<()> {
@@ -136,12 +168,17 @@ fn build_stem_outputs(
             .unwrap_or(fallback.min(stems_count.saturating_sub(1)))
     };
 
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("wav-");
+    #[cfg(unix)]
+    builder.permissions(fs::Permissions::from_mode(0o666));
+
     STEM_NAMES
         .into_iter()
         .enumerate()
         .map(|(idx, stem_name)| {
-            let staged_path = NamedTempFile::new_in(staging_dir)?.into_temp_path();
-            let writer = create_wav_writer(&staged_path, sample_rate, 2)?;
+            let (file, staged_path) = builder.tempfile_in(staging_dir)?.into_parts();
+            let writer = wav_writer_for_file(file, sample_rate, 2)?;
             Ok(StemOutput {
                 stem_idx: get_idx(stem_name, idx),
                 stem_name,
@@ -179,8 +216,7 @@ pub fn split_file(input_path: &str, opts: SplitOptions) -> Result<SplitResult> {
         output_dir
     })?;
     let output_paths = build_output_paths(input_path, output_dir);
-    let destinations = build_output_paths(input_path, &output_root);
-    ensure_targets_vacant(&destinations)?;
+    ensure_targets_vacant(&build_output_paths(input_path, &output_root))?;
 
     emit_split_progress(SplitProgress::Stage("resolve_model"));
     let handle = ensure_model(&opts.model_name, opts.manifest_url_override.as_deref())?;
@@ -223,9 +259,16 @@ pub fn split_file(input_path: &str, opts: SplitOptions) -> Result<SplitResult> {
     };
 
     fs::create_dir_all(&output_root)?;
-    let staging = tempfile::Builder::new()
-        .prefix(".stem-splitter-")
-        .tempdir_in(&output_root)?;
+    // Use extended-length paths for tempfile's native Windows rename without
+    // asking a network share for the canonical names of its ancestors.
+    #[cfg(windows)]
+    let output_root = extended_windows_path(&output_root);
+    let destinations = build_output_paths(input_path, &output_root);
+    let mut staging_builder = tempfile::Builder::new();
+    staging_builder.prefix(".stem-splitter-");
+    #[cfg(unix)]
+    staging_builder.permissions(fs::Permissions::from_mode(0o700));
+    let staging = staging_builder.tempdir_in(&output_root)?;
 
     let mut left_raw = vec![0f32; win];
     let mut right_raw = vec![0f32; win];
@@ -312,6 +355,22 @@ pub fn split_file(input_path: &str, opts: SplitOptions) -> Result<SplitResult> {
 #[cfg(test)]
 mod export_tests {
     use super::*;
+    use tempfile::NamedTempFile;
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_publication_paths_keep_drive_and_unc_roots() {
+        for (path, expected) in [
+            (r"C:/exports/song", r"\\?\C:\exports\song"),
+            (r"\\server\share\exports", r"\\?\UNC\server\share\exports"),
+            (r"\\?\C:\exports", r"\\?\C:\exports"),
+        ] {
+            assert_eq!(
+                extended_windows_path(Path::new(path)).as_os_str(),
+                std::ffi::OsStr::new(expected)
+            );
+        }
+    }
 
     #[test]
     fn racing_publishers_leave_one_complete_set() {

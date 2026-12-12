@@ -74,6 +74,17 @@ fn split_file_preserves_duration_and_alignment_across_sample_rates() {
                         .starts_with('.')),
                     "the first export must not be published while inference is running"
                 );
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let staging = fs::read_dir(&out_dir).unwrap().next().unwrap().unwrap();
+                    assert!(staging.file_type().unwrap().is_dir());
+                    assert_eq!(
+                        staging.metadata().unwrap().permissions().mode() & 0o077,
+                        0,
+                        "the staging directory must be accessible only to its owner"
+                    );
+                }
             }
             if matches!(progress, SplitProgress::Stage("finalize")) {
                 if let Some(path) = late_collision.lock().unwrap().take() {
@@ -157,6 +168,13 @@ fn split_file_preserves_duration_and_alignment_across_sample_rates() {
             res.bass_path,
             res.other_path,
         ] {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let input_mode = fs::metadata(&in_wav).unwrap().permissions().mode() & 0o777;
+                let output_mode = fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+                assert_eq!(output_mode, input_mode, "WAV exports must honor the umask");
+            }
             let reader = hound::WavReader::open(&p).unwrap();
             assert_eq!(reader.spec().channels, 2);
             assert_eq!(reader.spec().sample_rate, 44_100);
@@ -213,6 +231,26 @@ fn split_file_preserves_duration_and_alignment_across_sample_rates() {
     assert_eq!(fs::read(&occupied).unwrap(), b"created by another exporter");
     assert_eq!(fs::read_dir(&late_dir).unwrap().count(), 1);
     assert_eq!(finished.load(Ordering::Relaxed), finished_before);
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        let mut long_dir = tmp.path().join("long");
+        while long_dir.as_os_str().encode_wide().count() < 280 {
+            long_dir.push("nested-output-directory");
+        }
+        let result = split_file(
+            first_input.to_str().unwrap(),
+            SplitOptions {
+                output_dir: long_dir.to_str().unwrap().into(),
+                ..opts.clone()
+            },
+        )
+        .expect("publishing WAVs in a long Windows path must work");
+        let expected = long_dir.join("in_44100_8000_vocals.wav");
+        assert_eq!(std::path::Path::new(&result.vocals_path), expected);
+        assert!(expected.is_file());
+    }
 
     let unsupported_wav = tmp.path().join("unsupported_rate.wav");
     write_audio(

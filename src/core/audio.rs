@@ -93,6 +93,14 @@ pub fn create_wav_writer<P: AsRef<Path>>(
         std::fs::create_dir_all(parent)?;
     }
 
+    wav_writer_for_file(File::create(path)?, sample_rate, channels)
+}
+
+pub(crate) fn wav_writer_for_file(
+    file: File,
+    sample_rate: u32,
+    channels: u16,
+) -> Result<WavWriter> {
     let spec = hound::WavSpec {
         channels,
         sample_rate,
@@ -100,7 +108,7 @@ pub fn create_wav_writer<P: AsRef<Path>>(
         sample_format: hound::SampleFormat::Int,
     };
 
-    Ok(hound::WavWriter::create(path, spec)?)
+    Ok(hound::WavWriter::new(BufWriter::new(file), spec)?)
 }
 
 pub fn sample_to_i16(sample: f32) -> i16 {
