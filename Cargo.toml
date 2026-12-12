@@ -2,6 +2,7 @@
 name = "stem-splitter-core"
 version = "1.2.0"
 edition = "2021"
+rust-version = "1.89"
 description = "Core library for AI-powered audio stem separation"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/gentij/stem-splitter-core"

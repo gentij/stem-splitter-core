@@ -7,7 +7,7 @@ use crate::{
     error::Result,
     io::progress::{emit_split_progress, SplitProgress},
     model::model_manager::ensure_model,
-    types::{SplitOptions, SplitResult},
+    types::{ModelManifest, SplitOptions, SplitResult},
 };
 
 use std::{
@@ -116,6 +116,25 @@ fn build_stem_outputs(
     ])
 }
 
+pub(crate) fn validate_manifest(manifest: &ModelManifest) -> Result<()> {
+    if manifest.sample_rate != 44100 {
+        return Err(anyhow::anyhow!("Currently expecting 44.1k model").into());
+    }
+    if manifest.window == 0 || manifest.hop == 0 || manifest.hop > manifest.window {
+        return Err(anyhow::anyhow!("Bad win/hop in manifest").into());
+    }
+    #[cfg(not(feature = "engine-mock"))]
+    if manifest.window != engine::DEMUCS_T {
+        return Err(anyhow::anyhow!(
+            "Bad window length {} (expected {})",
+            manifest.window,
+            engine::DEMUCS_T
+        )
+        .into());
+    }
+    Ok(())
+}
+
 pub fn split_file(input_path: &str, opts: SplitOptions) -> Result<SplitResult> {
     emit_split_progress(SplitProgress::Stage("resolve_model"));
     let handle = ensure_model(&opts.model_name, opts.manifest_url_override.as_deref())?;
@@ -124,10 +143,7 @@ pub fn split_file(input_path: &str, opts: SplitOptions) -> Result<SplitResult> {
     engine::preload(&handle)?;
 
     let mf = engine::manifest();
-
-    if mf.sample_rate != 44100 {
-        return Err(anyhow::anyhow!("Currently expecting 44.1k model").into());
-    }
+    validate_manifest(mf)?;
 
     emit_split_progress(SplitProgress::Stage("read_audio"));
     let audio = read_audio(input_path)?;
@@ -139,10 +155,6 @@ pub fn split_file(input_path: &str, opts: SplitOptions) -> Result<SplitResult> {
 
     let win = mf.window;
     let hop = mf.hop;
-
-    if !(win > 0 && hop > 0 && hop <= win) {
-        return Err(anyhow::anyhow!("Bad win/hop in manifest").into());
-    }
 
     if std::env::var("DEBUG_STEMS").is_ok() {
         eprintln!(

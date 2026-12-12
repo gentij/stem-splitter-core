@@ -4,6 +4,7 @@ use httpmock::prelude::*;
 use sha2::{Digest, Sha256};
 use std::f32::consts::PI;
 use std::fs;
+use std::process::Command;
 use tempfile::tempdir;
 
 use hound;
@@ -18,10 +19,10 @@ fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(h.finalize())
 }
 
-fn manifest_json(model_url: &str, sha_hex: &str) -> String {
+fn manifest_json(model_name: &str, model_url: &str, sha_hex: &str) -> String {
     format!(
         r#"{{
-  "name": "mdx_mock",
+  "name": "{model_name}",
   "version": "1.0.0",
   "backend": "onnx",
   "sample_rate": 44100,
@@ -53,31 +54,34 @@ fn split_file_preserves_duration_and_alignment_across_sample_rates() {
     fs::create_dir_all(&out_dir).unwrap();
 
     let server = MockServer::start();
-    let model_body = b"this is the mock onnx payload";
-    let model_sha = sha256_hex(model_body);
+    let model_name = tmp.path().file_name().unwrap().to_string_lossy();
+    let manifest_path = format!("/{model_name}.json");
+    let model_body = format!("this is the mock onnx payload for {model_name}");
+    let model_sha = sha256_hex(model_body.as_bytes());
 
-    let _model = server.mock(|when, then| {
+    let mut model = server.mock(|when, then| {
         when.method(GET).path("/mock.onnx");
         then.status(200)
             .header("Content-Length", model_body.len().to_string().as_str())
-            .body(model_body.as_slice());
+            .body(model_body.as_bytes());
     });
 
-    let _manifest = server.mock(|when, then| {
-        when.method(GET).path("/m.json");
+    let mut manifest = server.mock(|when, then| {
+        when.method(GET).path(manifest_path.as_str());
         then.status(200)
             .header("Content-Type", "application/json")
             .body(manifest_json(
+                &model_name,
                 &format!("{}/mock.onnx", server.base_url()),
                 &model_sha,
             ));
     });
 
-    let manifest_url = format!("{}/m.json", server.base_url());
+    let manifest_url = format!("{}{manifest_path}", server.base_url());
 
     let opts = SplitOptions {
         model_name: "ignored".into(),
-        manifest_url_override: Some(manifest_url),
+        manifest_url_override: Some(manifest_url.clone()),
         output_dir: out_dir.to_string_lossy().into(),
     };
 
@@ -156,6 +160,55 @@ fn split_file_preserves_duration_and_alignment_across_sample_rates() {
         },
     )
     .unwrap();
-    let error = split_file(unsupported_wav.to_str().unwrap(), opts).unwrap_err();
+    let error = split_file(unsupported_wav.to_str().unwrap(), opts.clone()).unwrap_err();
     assert!(error.to_string().contains("Unsupported resampling ratio"));
+
+    manifest.delete();
+    let mut incompatible = server.mock(|when, then| {
+        when.method(GET).path(manifest_path.as_str());
+        then.status(200).body(
+            manifest_json(
+                &model_name,
+                &format!("{}/mock.onnx", server.base_url()),
+                &model_sha,
+            )
+            .replace("\"sample_rate\": 44100", "\"sample_rate\": 48000"),
+        );
+    });
+    let result = Command::new(env!("CARGO_BIN_EXE_stem-splitter"))
+        .args([
+            "prepare",
+            "--refresh",
+            "--quiet",
+            "--manifest-url",
+            &manifest_url,
+        ])
+        .output()
+        .unwrap();
+    assert!(!result.status.success(), "refresh accepted a 48 kHz model");
+    assert!(String::from_utf8_lossy(&result.stderr).contains("44.1k"));
+    incompatible.assert_hits(1);
+    incompatible.delete();
+
+    model.delete();
+    let unavailable = server.mock(|when, then| {
+        when.method(GET);
+        then.status(503);
+    });
+    let output_dir = tmp.path().join("offline");
+    let output = Command::new(env!("CARGO_BIN_EXE_stem-splitter"))
+        .args(["split", "--quiet", "--manifest-url", &manifest_url])
+        .arg("--input")
+        .arg(tmp.path().join("in_44100_8000.wav"))
+        .arg("--output")
+        .arg(&output_dir)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "fresh process could not split offline: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    unavailable.assert_hits(0);
+    assert!(output_dir.join("in_44100_8000_vocals.wav").is_file());
 }

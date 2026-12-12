@@ -50,7 +50,7 @@ static ENGINE_CONTEXT: OnceCell<EngineContext> = OnceCell::new();
 #[cfg(not(feature = "engine-mock"))]
 static RUNTIME_EP_FALLBACK_USED: AtomicBool = AtomicBool::new(false);
 
-const DEMUCS_T: usize = 343_980;
+pub(crate) const DEMUCS_T: usize = 343_980;
 const DEMUCS_F: usize = 2048;
 const DEMUCS_FRAMES: usize = 336;
 const DEMUCS_NFFT: usize = 4096;
