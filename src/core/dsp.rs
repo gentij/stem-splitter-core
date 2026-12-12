@@ -1,9 +1,120 @@
+use anyhow::{ensure, Context, Result};
 use num_complex::Complex32;
 use once_cell::sync::Lazy;
 use rayon::prelude::*;
+use rubato::{FftFixedInOut, Resampler};
 use rustfft::{num_traits::Zero, Fft, FftPlanner};
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
+
+use crate::types::AudioData;
+
+fn resampled_frame_count(
+    input_frames: usize,
+    input_rate: u32,
+    output_rate: u32,
+    max_output_frames: usize,
+) -> Result<usize> {
+    let frames = ((input_frames as u128 * u128::from(output_rate) + u128::from(input_rate / 2))
+        / u128::from(input_rate))
+    .max(1);
+    ensure!(
+        frames <= max_output_frames as u128,
+        "Audio exceeds the output limit of {max_output_frames} frames at {output_rate} Hz"
+    );
+    Ok(frames as usize)
+}
+
+pub(crate) fn resample_audio(
+    audio: AudioData,
+    sample_rate: u32,
+    max_output_frames: usize,
+) -> Result<AudioData> {
+    ensure!(
+        audio.sample_rate > 0 && sample_rate > 0 && audio.channels > 0,
+        "Invalid audio format for resampling: {} Hz, {} channels, target {} Hz",
+        audio.sample_rate,
+        audio.channels,
+        sample_rate
+    );
+    let channels = usize::from(audio.channels);
+    let input_frames = audio.samples.len() / channels;
+    let output_frames = resampled_frame_count(
+        input_frames,
+        audio.sample_rate,
+        sample_rate,
+        max_output_frames,
+    )?;
+    if audio.sample_rate == sample_rate {
+        return Ok(audio);
+    }
+
+    let (input_rate, output_rate) = (u64::from(audio.sample_rate), u64::from(sample_rate));
+    let (mut a, mut b) = (input_rate, output_rate);
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    // Use even FFT blocks on both timelines so the filter's half-block delay
+    // is a whole number of frames at both rates.
+    let (input_ratio, output_ratio) = (input_rate / a, output_rate / a);
+    let quantum = 2 * output_ratio;
+    let chunk_size = 1024u64.div_ceil(quantum) * quantum;
+    // Unusual rate ratios can require very large FFTs even for a short clip.
+    const MAX_BLOCK_FRAMES: u64 = 1 << 18;
+    let input_chunk_size = (chunk_size / output_ratio) * input_ratio;
+    ensure!(
+        chunk_size.max(input_chunk_size) <= MAX_BLOCK_FRAMES,
+        "Unsupported resampling ratio: {input_rate} Hz to {output_rate} Hz requires an oversized FFT block"
+    );
+    let mut resampler = FftFixedInOut::<f32>::new(
+        audio.sample_rate as usize,
+        sample_rate as usize,
+        chunk_size as usize,
+        channels,
+    )?;
+    let input_block = resampler.input_frames_next();
+    let output_block = resampler.output_frames_next();
+    let delay = output_block / 2;
+
+    let mut input = vec![vec![0.0; input_block]; channels];
+    let mut output = vec![Vec::with_capacity(output_block); channels];
+    let output_samples = output_frames
+        .checked_mul(channels)
+        .context("Resampled audio is too large")?;
+    let mut samples = Vec::new();
+    samples
+        .try_reserve_exact(output_samples)
+        .context("Could not allocate the resampled audio buffer")?;
+    let mut blocks = audio.samples.chunks(input_block * channels);
+    let mut skip = delay;
+
+    while samples.len() / channels < output_frames {
+        // Pad a partial final block, then feed zeros if needed to flush the delay.
+        let block = blocks.next().unwrap_or_default();
+        for (channel, buffer) in input.iter_mut().enumerate() {
+            buffer.fill(0.0);
+            for (dst, src) in buffer
+                .iter_mut()
+                .zip(block.iter().skip(channel).step_by(channels))
+            {
+                *dst = *src;
+            }
+        }
+        resampler.process_into_buffer(&input, &mut output, None)?;
+
+        let take = (output_frames - samples.len() / channels).min(output_block - skip);
+        for i in skip..skip + take {
+            samples.extend(output.iter().map(|channel| channel[i]));
+        }
+        skip = 0;
+    }
+
+    Ok(AudioData {
+        samples,
+        sample_rate,
+        channels: audio.channels,
+    })
+}
 
 /// Cached FFT components
 struct FftCacheEntry {
@@ -409,6 +520,18 @@ pub fn istft_cac_stereo_parallel(
 mod tests {
     use super::*;
     use approx::assert_abs_diff_eq;
+
+    #[test]
+    fn resampled_frame_count_rejects_outputs_larger_than_stereo_wav() {
+        let limit = crate::core::audio::MAX_STEREO_WAV_FRAMES;
+        assert_eq!(
+            resampled_frame_count(1_073_741_814, 44_100, 44_100, limit).unwrap(),
+            1_073_741_814
+        );
+        assert!(resampled_frame_count(1_073_741_815, 44_100, 44_100, limit).is_err());
+        // A small input at a very low rate can exceed the limit after conversion.
+        assert!(resampled_frame_count(25_000, 1, 44_100, limit).is_err());
+    }
 
     #[test]
     fn stft_into_matches_wrapper_output() {
