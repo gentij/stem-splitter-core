@@ -251,6 +251,11 @@ pub struct SplitResult {
 
 Pre-loads and caches a model for faster subsequent splits.
 
+The process keeps one engine session. Repeating `prepare_model` or `split_file`
+with the same model path, manifest, and execution settings reuses it. Start a
+new process to switch models, load a refreshed manifest, or change execution-provider
+or threading settings. Provider-cache reset and probing only happen on initialization.
+
 **Parameters:**
 - `model_name`: Name of the model to prepare
 - `manifest_url_override`: Optional URL to override the manifest location
