@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Resample input audio to the model's sample rate before splitting so exported stems retain the source's pitch and duration.
+
 ## [1.2.0] - 2026-04-13
 
 ### ⚡ Performance & Acceleration

@@ -45,28 +45,12 @@ fn manifest_json(model_url: &str, sha_hex: &str) -> String {
 }
 
 #[test]
-fn split_file_produces_four_stems() {
+fn split_file_preserves_duration_and_alignment_across_sample_rates() {
     let tmp = tempdir().unwrap();
     std::env::set_var("XDG_CACHE_HOME", tmp.path());
 
-    let in_wav = tmp.path().join("in.wav");
     let out_dir = tmp.path().join("out");
     fs::create_dir_all(&out_dir).unwrap();
-
-    let sr = 44_100u32;
-    let frames = 8000usize;
-    let mut samples = Vec::with_capacity(frames * 2);
-    for i in 0..frames {
-        let t = i as f32 / sr as f32;
-        samples.push((2.0 * PI * 440.0 * t).sin() * 0.2);
-        samples.push((2.0 * PI * 660.0 * t).sin() * 0.2);
-    }
-    let audio = AudioData {
-        samples,
-        sample_rate: sr,
-        channels: 2,
-    };
-    write_audio(in_wav.to_str().unwrap(), &audio).unwrap();
 
     let server = MockServer::start();
     let model_body = b"this is the mock onnx payload";
@@ -97,18 +81,81 @@ fn split_file_produces_four_stems() {
         output_dir: out_dir.to_string_lossy().into(),
     };
 
-    let res = split_file(in_wav.to_str().unwrap(), opts).expect("split_file failed");
-
-    for p in [
-        &res.vocals_path,
-        &res.drums_path,
-        &res.bass_path,
-        &res.other_path,
+    for (sample_rate, frames, channels, expected_frames) in [
+        (44_100, 8000, 2, 8000),
+        (48_000, 9601, 2, 8821),
+        // Long enough for the comparison to include samples from the flush block.
+        (48_000, 10_080, 2, 9261),
+        (96_000, 19_203, 1, 8821),
+        (22_050, 2206, 1, 4412),
+        (96_000, 1, 1, 1),
     ] {
-        assert!(std::path::Path::new(p).exists(), "missing stem {p}");
-        let r = hound::WavReader::open(p).unwrap();
-        assert_eq!(r.spec().channels, 2);
-        assert_eq!(r.spec().sample_rate, sr);
-        assert!(r.into_samples::<i16>().count() > 0);
+        let in_wav = tmp.path().join(format!("in_{sample_rate}_{frames}.wav"));
+        let mut samples = Vec::with_capacity(frames * usize::from(channels));
+        for i in 0..frames {
+            let t = i as f32 / sample_rate as f32;
+            samples.push(if frames == 1 {
+                0.2
+            } else {
+                (2.0 * PI * 440.0 * t).sin() * 0.2
+            });
+            if channels == 2 {
+                samples.push((2.0 * PI * 660.0 * t).sin() * 0.2);
+            }
+        }
+        write_audio(
+            in_wav.to_str().unwrap(),
+            &AudioData {
+                samples,
+                sample_rate,
+                channels,
+            },
+        )
+        .unwrap();
+
+        let res = split_file(in_wav.to_str().unwrap(), opts.clone()).expect("split_file failed");
+        for p in [
+            res.vocals_path,
+            res.drums_path,
+            res.bass_path,
+            res.other_path,
+        ] {
+            let reader = hound::WavReader::open(&p).unwrap();
+            assert_eq!(reader.spec().channels, 2);
+            assert_eq!(reader.spec().sample_rate, 44_100);
+            let samples: Vec<i16> = reader
+                .into_samples()
+                .map(|sample| sample.unwrap())
+                .collect();
+            assert_eq!(samples.len() / 2, expected_frames, "wrong duration: {p}");
+            if frames == 1 {
+                assert!(samples[0] > 1000 && samples[0] == samples[1], "{p}");
+            }
+
+            // Compare both channels to the original tones on the 44.1 kHz timeline.
+            // Skip the edges, where filtering a finite signal can affect the waveform.
+            for i in 256..expected_frames.saturating_sub(256) {
+                let t = i as f32 / 44_100.0;
+                let right_hz = if channels == 2 { 660.0 } else { 440.0 };
+                for (channel, hz) in [440.0, right_hz].into_iter().enumerate() {
+                    let expected = (2.0 * PI * hz * t).sin() * 0.2;
+                    let actual = f32::from(samples[2 * i + channel]) / f32::from(i16::MAX);
+                    assert!((actual - expected).abs() < 0.002, "misaligned {p} at frame {i}, channel {channel}: expected {expected}, got {actual}");
+                }
+            }
+        }
     }
+
+    let unsupported_wav = tmp.path().join("unsupported_rate.wav");
+    write_audio(
+        unsupported_wav.to_str().unwrap(),
+        &AudioData {
+            samples: vec![0.2; 16],
+            sample_rate: 133_001,
+            channels: 1,
+        },
+    )
+    .unwrap();
+    let error = split_file(unsupported_wav.to_str().unwrap(), opts).unwrap_err();
+    assert!(error.to_string().contains("Unsupported resampling ratio"));
 }

@@ -11,6 +11,10 @@ use crate::types::AudioData;
 
 pub type WavWriter = hound::WavWriter<BufWriter<File>>;
 
+// RIFF stores the file size minus 8 in a u32. A stereo PCM16 WAV has
+// 36 remaining header bytes and 4 bytes per frame.
+pub(crate) const MAX_STEREO_WAV_FRAMES: usize = ((u32::MAX - 36) / 4) as usize;
+
 pub fn read_audio<P: AsRef<Path>>(path: P) -> Result<AudioData> {
     let path: &Path = path.as_ref();
 

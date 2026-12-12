@@ -1,6 +1,7 @@
 use crate::{
     core::{
-        audio::{create_wav_writer, read_audio, sample_to_i16, WavWriter},
+        audio::{create_wav_writer, read_audio, sample_to_i16, WavWriter, MAX_STEREO_WAV_FRAMES},
+        dsp::resample_audio,
         engine,
     },
     error::Result,
@@ -130,11 +131,11 @@ pub fn split_file(input_path: &str, opts: SplitOptions) -> Result<SplitResult> {
 
     emit_split_progress(SplitProgress::Stage("read_audio"));
     let audio = read_audio(input_path)?;
-    let n = audio_frame_count(&audio.samples, audio.channels);
-
-    if n == 0 {
+    if audio_frame_count(&audio.samples, audio.channels) == 0 {
         return Err(anyhow::anyhow!("Empty audio").into());
     }
+    let audio = resample_audio(audio, mf.sample_rate, MAX_STEREO_WAV_FRAMES)?;
+    let n = audio_frame_count(&audio.samples, audio.channels);
 
     let win = mf.window;
     let hop = mf.hop;
