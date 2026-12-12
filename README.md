@@ -211,6 +211,17 @@ Main function to split an audio file into stems.
 **Returns:**
 - `SplitResult` containing paths to the separated stem files
 
+Stems keep the flat names `<input_stem>_vocals.wav`, `_drums.wav`, `_bass.wav`,
+and `_other.wav` in `output_dir`. Existing files (including same-name tracks
+from another folder) are never overwritten. Choose a different output directory
+to export both.
+
+All WAVs are written to a temporary directory on the output filesystem and
+finalized before any final filename is published. If publication fails, the
+splitter attempts to remove the files it published for that job. The four names
+are published individually, not as one filesystem transaction: a process crash
+during that step can leave a subset of complete WAVs and a hidden staging folder.
+
 ### `SplitOptions`
 
 Configuration struct for the separation process.

@@ -5,12 +5,14 @@ use sha2::{Digest, Sha256};
 use std::f32::consts::PI;
 use std::fs;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use tempfile::tempdir;
 
 use hound;
 use stem_splitter_core::core::audio::write_audio;
 use stem_splitter_core::core::splitter::split_file;
-use stem_splitter_core::{AudioData, SplitOptions};
+use stem_splitter_core::{set_split_progress_callback, AudioData, SplitOptions, SplitProgress};
 
 // Compute hex sha256 for arbitrary bytes
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -52,6 +54,37 @@ fn split_file_preserves_duration_and_alignment_across_sample_rates() {
 
     let out_dir = tmp.path().join("out");
     fs::create_dir_all(&out_dir).unwrap();
+    let saw_chunk = Arc::new(AtomicBool::new(false));
+    let finished = Arc::new(AtomicUsize::new(0));
+    let late_collision = Arc::new(Mutex::new(None::<std::path::PathBuf>));
+    set_split_progress_callback({
+        let out_dir = out_dir.clone();
+        let saw_chunk = Arc::clone(&saw_chunk);
+        let finished = Arc::clone(&finished);
+        let late_collision = Arc::clone(&late_collision);
+        move |progress| {
+            if matches!(progress, SplitProgress::Chunks { .. })
+                && !saw_chunk.swap(true, Ordering::Relaxed)
+            {
+                assert!(
+                    fs::read_dir(&out_dir).unwrap().all(|entry| entry
+                        .unwrap()
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with('.')),
+                    "the first export must not be published while inference is running"
+                );
+            }
+            if matches!(progress, SplitProgress::Stage("finalize")) {
+                if let Some(path) = late_collision.lock().unwrap().take() {
+                    fs::write(path, b"created by another exporter").unwrap();
+                }
+            }
+            if matches!(progress, SplitProgress::Finished) {
+                finished.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    });
 
     let server = MockServer::start();
     let model_name = tmp.path().file_name().unwrap().to_string_lossy();
@@ -149,6 +182,37 @@ fn split_file_preserves_duration_and_alignment_across_sample_rates() {
             }
         }
     }
+    assert!(saw_chunk.load(Ordering::Relaxed));
+
+    let first_input = tmp.path().join("in_44100_8000.wav");
+    let original_stem = out_dir.join("in_44100_8000_vocals.wav");
+    let original_bytes = fs::read(&original_stem).unwrap();
+    let other_input = tmp
+        .path()
+        .join("another_album")
+        .join(first_input.file_name().unwrap());
+    fs::create_dir(other_input.parent().unwrap()).unwrap();
+    fs::copy(&first_input, &other_input).unwrap();
+    let error = split_file(other_input.to_str().unwrap(), opts.clone()).unwrap_err();
+    assert!(error.to_string().contains("Stem output already exists"));
+    assert_eq!(fs::read(&original_stem).unwrap(), original_bytes);
+
+    let late_dir = tmp.path().join("late_collision");
+    let occupied = late_dir.join("in_44100_8000_drums.wav");
+    *late_collision.lock().unwrap() = Some(occupied.clone());
+    let finished_before = finished.load(Ordering::Relaxed);
+    let error = split_file(
+        first_input.to_str().unwrap(),
+        SplitOptions {
+            output_dir: late_dir.to_string_lossy().into_owned(),
+            ..opts.clone()
+        },
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("Could not publish stem"));
+    assert_eq!(fs::read(&occupied).unwrap(), b"created by another exporter");
+    assert_eq!(fs::read_dir(&late_dir).unwrap().count(), 1);
+    assert_eq!(finished.load(Ordering::Relaxed), finished_before);
 
     let unsupported_wav = tmp.path().join("unsupported_rate.wav");
     write_audio(
