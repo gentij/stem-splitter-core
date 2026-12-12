@@ -1,8 +1,8 @@
 use clap::{Parser, Subcommand};
 use std::process;
 use stem_splitter_core::{
-    prepare_model, set_download_progress_callback, set_split_progress_callback, split_file,
-    SplitOptions, SplitProgress,
+    prepare_model, refresh_and_prepare_model, set_download_progress_callback,
+    set_split_progress_callback, split_file, SplitOptions, SplitProgress,
 };
 
 #[derive(Parser)]
@@ -40,6 +40,10 @@ enum Commands {
         #[arg(long)]
         manifest_url: Option<String>,
 
+        /// Check the remote manifest for an updated model.
+        #[arg(long)]
+        refresh: bool,
+
         #[arg(short, long)]
         quiet: bool,
     },
@@ -62,8 +66,9 @@ fn main() {
         Commands::Prepare {
             model,
             manifest_url,
+            refresh,
             quiet,
-        } => handle_prepare(model, manifest_url, quiet),
+        } => handle_prepare(model, manifest_url, refresh, quiet),
         Commands::List => handle_list(),
     };
 
@@ -132,6 +137,7 @@ fn handle_split(
 fn handle_prepare(
     model: String,
     manifest_url: Option<String>,
+    refresh: bool,
     quiet: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     if !quiet {
@@ -159,7 +165,11 @@ fn handle_prepare(
         });
     }
 
-    prepare_model(&model, manifest_url.as_deref())?;
+    if refresh {
+        refresh_and_prepare_model(&model, manifest_url.as_deref())?;
+    } else {
+        prepare_model(&model, manifest_url.as_deref())?;
+    }
 
     if !quiet {
         eprintln!("✅ Model prepared successfully!");

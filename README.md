@@ -81,7 +81,7 @@ stem-splitter-core = "1.0.0"
 
 ### System Requirements
 
-- **Rust 1.70+**
+- **Rust 1.89+**
 - **~200MB disk space** for model storage (first run only)
 - **4GB+ RAM** recommended for processing
 
@@ -331,6 +331,13 @@ This is the default and currently supported model:
 
 The model is automatically downloaded from [HuggingFace](https://huggingface.co/gentij/htdemucs-ort/resolve/main/manifest.json) on first use and cached locally in your system's cache directory with SHA-256 verification.
 
+Once the manifest and model are cached, `split` and `prepare` use the verified
+local copy without contacting the server. To explicitly check for an update, run
+`stem-splitter prepare --refresh`, or use `refresh_model(model_name, manifest_url_override)`
+from Rust. A failed refresh leaves the previous verified model available. The
+Rust function updates the disk cache; restart an already-running engine to use
+the updated model.
+
 ### Model Registry
 
 The library includes a built-in model registry (`models/registry.json`) that maps model names to their manifest URLs. This allows users to simply specify `"htdemucs_ort_v1"` without needing to remember or provide the full HuggingFace URL.
@@ -560,7 +567,10 @@ A: Identical quality - we use the same model architecture, just optimized for ON
 A: Yes! Use the `manifest_url_override` option to point to your own model manifest.
 
 **Q: Does it work offline?**  
-A: Yes, after the initial model download, everything works offline.
+A: Yes. Run `stem-splitter prepare` once online for the model and manifest URL you
+intend to use. If upgrading from a version that cached only the model file, run
+`prepare` once online to cache its manifest; the existing verified file is reused
+if it matches. If the cache is removed or damaged, reconnect to restore it.
 
 **Q: What sample rates are supported?**  
 A: Input audio is automatically resampled to 44.1kHz for processing.
@@ -583,7 +593,7 @@ Contributions are welcome! Please feel free to submit a Pull Request. For major 
 ### Development Setup
 
 1. Clone the repository
-2. Install Rust (1.70+): https://rustup.rs
+2. Install Rust (1.89+): https://rustup.rs
 3. Run `cargo build`
 4. Run tests: `cargo test`
 
