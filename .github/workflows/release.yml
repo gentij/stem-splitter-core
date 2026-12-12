@@ -22,8 +22,9 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install Rust (stable)
-        uses: dtolnay/rust-toolchain@stable
+      # Match CI until ort-sys supports the nested Cargo build layout.
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@1.98.0
 
       - name: Cache cargo builds
         uses: Swatinem/rust-cache@v2
@@ -57,8 +58,8 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install Rust (stable)
-        uses: dtolnay/rust-toolchain@stable
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@1.98.0
 
       - name: Verify version matches tag
         run: |
