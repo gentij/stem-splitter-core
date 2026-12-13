@@ -94,6 +94,16 @@ struct CoreMlOptions {
 }
 
 impl ProviderOptions {
+    #[cfg(all(test, not(feature = "engine-mock")))]
+    pub(crate) fn for_registration_test(forced: Option<&str>) -> Self {
+        Self {
+            request: resolve_ep_request_for_target("linux", "x86_64", false, forced, None).unwrap(),
+            cache_bypass: true,
+            #[cfg(all(feature = "coreml", target_os = "macos"))]
+            coreml: None,
+        }
+    }
+
     pub(crate) fn from_env() -> Result<Self> {
         let request = resolve_ep_request_from_env()?;
         #[cfg(all(feature = "coreml", target_os = "macos"))]
@@ -138,36 +148,35 @@ pub(crate) struct SelectedSession {
     pub(crate) kind: EpKind,
 }
 
-pub(crate) fn create_best_session<FCpu, FEp, FProbe>(
+pub(crate) fn create_best_session<FProvider, FCpu, FEp, FProbe>(
     model_path: &Path,
     num_threads: usize,
     options: &ProviderOptions,
-    xnnpack_threads: NonZeroUsize,
+    mut build_provider: FProvider,
     mut build_cpu_session: FCpu,
     mut build_ep_session: FEp,
     mut probe_session: FProbe,
 ) -> Result<SelectedSession>
 where
+    FProvider: FnMut(EpKind) -> std::result::Result<ExecutionProviderDispatch, String>,
     FCpu: FnMut(&Path, usize) -> Result<Session>,
     FEp: FnMut(&Path, usize, EpKind, ExecutionProviderDispatch) -> Result<Session>,
     FProbe: FnMut(&mut Session) -> Result<()>,
 {
     let debug_enabled = is_debug_enabled();
-    ep_cache::maybe_reset_from_env()?;
     let cache_bypass = options.cache_bypass;
     let request = &options.request;
 
     if request.force_cpu {
+        let session = build_cpu_session(model_path, num_threads)?;
         if debug_enabled {
             eprintln!(
                 "ℹ️  CPU mode forced by environment (STEMMER_FORCE_CPU or STEMMER_EP_FORCE=cpu)"
             );
-        }
-        if debug_enabled {
-            eprintln!("✅ Execution provider selected: CPU");
+            eprintln!("✅ CPU-only session ready");
         }
         return Ok(SelectedSession {
-            session: build_cpu_session(model_path, num_threads)?,
+            session,
             kind: EpKind::Cpu,
         });
     }
@@ -197,7 +206,7 @@ where
             continue;
         }
 
-        match try_build_execution_provider(kind, options, xnnpack_threads) {
+        match build_provider(kind) {
             Ok(dispatch) => providers.push(EpCandidate { kind, dispatch }),
             Err(reason) => {
                 if request.forced_kind == Some(kind) {
@@ -221,7 +230,7 @@ where
         eprintln!("ℹ️  Configured EP candidates: {:?}", provider_names);
     }
 
-    if debug_enabled && !providers.is_empty() {
+    if debug_enabled && request.forced_kind.is_none() && !providers.is_empty() {
         eprintln!(
             "ℹ️  Trying execution providers sequentially ({} candidates) with CPU fallback",
             providers.len()
@@ -236,7 +245,7 @@ where
                 Err(e) => {
                     if request.forced_kind == Some(candidate.kind) {
                         return Err(anyhow!(
-                            "Failed to create forced execution provider '{}': {}",
+                            "Failed to create session for forced execution provider '{}': {}",
                             candidate.kind.env_name(),
                             e
                         )
@@ -244,7 +253,7 @@ where
                     }
                     if debug_enabled {
                         eprintln!(
-                            "⚠️  EP commit failed for {} (attempt #{}): {}",
+                            "⚠️  Session setup failed for {} (attempt #{}): {}",
                             ep_name,
                             idx + 1,
                             e
@@ -259,7 +268,7 @@ where
         if recently_healthy {
             if debug_enabled {
                 eprintln!(
-                    "✅ Execution provider selected: {} (attempt #{}, cached healthy probe)",
+                    "✅ Session ready with {} registered (attempt #{}, using cached session health; graph placement unknown)",
                     ep_name,
                     idx + 1
                 );
@@ -285,7 +294,7 @@ where
 
                 if debug_enabled {
                     eprintln!(
-                        "✅ Execution provider selected: {} (attempt #{})",
+                        "✅ Session ready with {} registered (attempt #{}, session probe passed; graph placement unknown)",
                         ep_name,
                         idx + 1
                     );
@@ -343,7 +352,7 @@ where
     let session = build_cpu_session(model_path, num_threads)?;
 
     if debug_enabled {
-        eprintln!("✅ Execution provider selected: CPU");
+        eprintln!("✅ CPU-only session ready");
     }
 
     Ok(SelectedSession {
@@ -570,7 +579,7 @@ fn check_provider_is_usable<E: ExecutionProvider>(provider: &E) -> std::result::
     }
 }
 
-fn try_build_execution_provider(
+pub(crate) fn try_build_execution_provider(
     kind: EpKind,
     _options: &ProviderOptions,
     _xnnpack_threads: NonZeroUsize,
