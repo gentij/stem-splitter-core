@@ -1,0 +1,252 @@
+#![cfg(not(feature = "engine-mock"))]
+
+use std::{f64::consts::TAU, path::Path, process::Command};
+use stem_splitter_core::{
+    core::audio::write_audio, ensure_model, io::crypto::verify_sha256, AudioData,
+};
+
+const MANIFEST_URL: &str = "https://huggingface.co/gentij/htdemucs-ort/resolve/e658666494d741b77fdc0e95d223d541d3dc3a36/manifest.json";
+const MODEL_SHA256: &str = "09dc165512d8ef7480bcb2cacea9dda82d571f8dbf421d8c44a2ca5568bec729";
+const SAMPLE_RATE: u32 = 44_100;
+const HOP: usize = 171_990;
+const FRAMES: usize = 2 * HOP + 8_193;
+const REGIONS: [usize; 7] = [
+    0,
+    88_200,
+    HOP - 1024,
+    HOP,
+    2 * HOP - 1024,
+    2 * HOP,
+    FRAMES - 1024,
+];
+const POINTS_PER_REGION: usize = 16;
+const STRIDE: usize = 67;
+const SEAM_RADIUS: usize = 8;
+const SEAM_STARTS: [usize; 2] = [HOP - SEAM_RADIUS, 2 * HOP - SEAM_RADIUS];
+const SEAM_POINTS: usize = 2 * SEAM_RADIUS + 1;
+const STEMS: [&str; 4] = ["vocals", "drums", "bass", "other"];
+type StemSnapshot<const R: usize, const P: usize> = [[[i16; 2]; P]; R];
+type Snapshot<const R: usize, const P: usize> = [StemSnapshot<R, P>; STEMS.len()];
+
+#[derive(serde::Deserialize)]
+struct CpuReference {
+    regions: Snapshot<{ REGIONS.len() }, POINTS_PER_REGION>,
+    seams: Snapshot<{ SEAM_STARTS.len() }, SEAM_POINTS>,
+}
+
+// A deterministic, non-silent stereo mix: different channel balances, pitched
+// material and transients. No external recording or separate fixture download.
+fn reference_input() -> AudioData {
+    let mut samples = Vec::with_capacity(FRAMES * 2);
+    for i in 0..FRAMES {
+        let t = i as f64 / f64::from(SAMPLE_RATE);
+        let tone = |hz: f64| (TAU * hz * t).sin();
+        let pulse = (t * 2.5).fract() / 2.5;
+        let kick =
+            0.29 * (TAU * (68.0 * pulse - 35.0 * pulse.powi(2))).sin() * (-32.0 * pulse).exp();
+        let noise = ((i as u32).wrapping_mul(1_664_525).rotate_left(13) >> 16) as f64
+            / f64::from(u16::MAX)
+            - 0.5;
+        let hat = noise * 0.21 * (-85.0 * (t * 5.0).fract() / 5.0).exp();
+        let bass = 0.16 * (tone(55.0) + 0.3 * tone(110.0)) * (0.7 + 0.3 * tone(2.5));
+        let chord = 0.06 * (tone(220.0) + tone(277.18) + tone(329.63));
+        let lead = 0.09 * (TAU * 392.0 * t + 0.8 * tone(5.0)).sin() * (0.6 + 0.4 * tone(1.1));
+        samples.push((kick + 0.7 * hat + 0.85 * bass + 0.95 * chord + 0.4 * lead) as f32);
+        samples.push((0.8 * kick + hat + 0.65 * bass + 0.45 * chord + 1.1 * lead) as f32);
+    }
+    AudioData {
+        samples,
+        sample_rate: SAMPLE_RATE,
+        channels: 2,
+    }
+}
+
+fn read_stem(path: &Path) -> Vec<i16> {
+    let reader = hound::WavReader::open(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    assert_eq!(reader.spec().sample_rate, SAMPLE_RATE);
+    assert_eq!(reader.spec().channels, 2);
+    assert_eq!(reader.spec().bits_per_sample, 16);
+    assert_eq!(reader.spec().sample_format, hound::SampleFormat::Int);
+    let pcm: Vec<i16> = reader
+        .into_samples()
+        .map(|sample| sample.unwrap())
+        .collect();
+    assert_eq!(pcm.len(), FRAMES * 2, "wrong duration: {}", path.display());
+    pcm
+}
+
+fn snapshot<const R: usize, const P: usize>(
+    samples: &[i16],
+    starts: [usize; R],
+    stride: usize,
+) -> StemSnapshot<R, P> {
+    starts.map(|start| {
+        std::array::from_fn(|point| {
+            let sample = 2 * (start + point * stride);
+            [samples[sample], samples[sample + 1]]
+        })
+    })
+}
+
+fn compare_snapshots<const R: usize, const P: usize>(
+    actual: &Snapshot<R, P>,
+    reference: &Snapshot<R, P>,
+    starts: [usize; R],
+) -> Result<(), String> {
+    for (stem, name) in STEMS.into_iter().enumerate() {
+        for (region, start) in starts.into_iter().enumerate() {
+            for channel in 0..2 {
+                let mut squared_error = 0.0;
+                let mut reference_energy = 0.0;
+                let mut peak_error: f64 = 0.0;
+                for (actual, reference) in actual[stem][region].iter().zip(&reference[stem][region])
+                {
+                    let expected = f64::from(reference[channel]);
+                    let error = f64::from(actual[channel]) - expected;
+                    squared_error += error * error;
+                    reference_energy += expected * expected;
+                    peak_error = peak_error.max(error.abs());
+                }
+                let reference_rms = (reference_energy / P as f64).sqrt();
+                let rmse = (squared_error / P as f64).sqrt();
+                // Small absolute floors in PCM units for quiet stems and
+                // relative headroom for numeric variation on louder stems.
+                let rmse_limit = 6.0 + 0.025 * reference_rms;
+                let peak_limit = 15.0 + 0.06 * reference_rms;
+                if rmse > rmse_limit || peak_error > peak_limit {
+                    return Err(format!(
+                        "{name} channel {channel} near frame {start}: RMSE {rmse:.2}/{rmse_limit:.2}, \
+                         peak error {peak_error:.2}/{peak_limit:.2} (PCM16 units)"
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn assert_aligned_to_input(input: &[f32], stems: &[Vec<i16>; STEMS.len()]) {
+    // The sum needn't equal the mixture sample for sample. Check its timing
+    // independently of the recorded reference, allowing for imperfect separation.
+    for start in REGIONS {
+        let correlation = |lag: isize| {
+            let mut sum_xy = 0.0;
+            let mut sum_xx = 0.0;
+            let mut sum_yy = 0.0;
+            for i in (start + 32)..(start + 992) {
+                for channel in 0..2 {
+                    let j = i.checked_add_signed(lag).unwrap();
+                    let x = f64::from(input[2 * i + channel]);
+                    let y: f64 = stems
+                        .iter()
+                        .map(|samples| f64::from(samples[2 * j + channel]))
+                        .sum();
+                    sum_xy += x * y;
+                    sum_xx += x * x;
+                    sum_yy += y * y;
+                }
+            }
+            sum_xy / (sum_xx * sum_yy).sqrt()
+        };
+        let peak = (-16..=16)
+            .max_by(|a, b| correlation(*a).total_cmp(&correlation(*b)))
+            .unwrap();
+        let at_zero = correlation(0);
+        assert!(
+            at_zero >= 0.98 && peak.abs() <= 1,
+            "misaligned near frame {start}: zero-lag correlation {at_zero:.4}, peak lag {peak} frames"
+        );
+    }
+}
+
+fn reference_snapshot() -> CpuReference {
+    serde_json::from_str(include_str!("fixtures/htdemucs_cpu_pcm16.json")).unwrap()
+}
+
+#[test]
+fn golden_comparison_allows_quantization_but_rejects_stem_and_boundary_changes() {
+    let reference = reference_snapshot();
+    let mut quantized = reference.regions;
+    for frame in quantized.iter_mut().flatten().flatten() {
+        frame[0] += 1;
+        frame[1] -= 1;
+    }
+    compare_snapshots(&quantized, &reference.regions, REGIONS).unwrap();
+
+    let mut swapped = reference.regions;
+    swapped.swap(2, 3);
+    assert!(compare_snapshots(&swapped, &reference.regions, REGIONS).is_err());
+
+    let mut seam_glitch = reference.seams;
+    // Change just one sample next to the hop (not the hop sample itself).
+    seam_glitch[3][0][SEAM_RADIUS + 1][0] += 1000;
+    assert!(compare_snapshots(&seam_glitch, &reference.seams, SEAM_STARTS).is_err());
+}
+
+#[test]
+#[ignore = "real CPU inference; downloads the pinned ~200 MB HTDemucs artifact on a cache miss"]
+fn real_model_cpu_matches_reference() {
+    let handle = ensure_model("htdemucs_ort_v1", Some(MANIFEST_URL)).unwrap();
+    assert!(
+        verify_sha256(&handle.local_path, MODEL_SHA256).unwrap(),
+        "unexpected baseline artifact: {}",
+        handle.local_path.display()
+    );
+    assert_eq!(handle.manifest.hop, HOP);
+    assert_eq!(handle.manifest.window, 2 * HOP);
+    assert_eq!(handle.manifest.sample_rate, SAMPLE_RATE);
+
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("reference.wav");
+    let output = dir.path().join("output");
+    let audio = reference_input();
+    write_audio(input.to_str().unwrap(), &audio).unwrap();
+
+    let split = Command::new(env!("CARGO_BIN_EXE_stem-splitter"))
+        .args([
+            "split",
+            "--quiet",
+            "--manifest-url",
+            MANIFEST_URL,
+            "--input",
+        ])
+        .arg(&input)
+        .arg("--output")
+        .arg(&output)
+        .env("STEMMER_FORCE_CPU", "1")
+        .env_remove("STEMMER_EP_FORCE")
+        .env_remove("STEMMER_EP_DISABLE")
+        .env_remove("STEMMER_EP_CACHE_RESET")
+        .env("STEMMER_ORT_INTRA_THREADS", "1")
+        .env("STEMMER_ORT_INTER_THREADS", "1")
+        .env("STEMMER_ORT_PARALLEL", "0")
+        .env("RAYON_NUM_THREADS", "1")
+        .output()
+        .unwrap();
+    assert!(
+        split.status.success(),
+        "real CPU split failed: {}",
+        String::from_utf8_lossy(&split.stderr)
+    );
+
+    let pcm = STEMS.map(|stem| read_stem(&output.join(format!("reference_{stem}.wav"))));
+    let reference = reference_snapshot();
+    let actual = pcm
+        .each_ref()
+        .map(|samples| snapshot(samples, REGIONS, STRIDE));
+    let seams = pcm
+        .each_ref()
+        .map(|samples| snapshot(samples, SEAM_STARTS, 1));
+    compare_snapshots(&actual, &reference.regions, REGIONS)
+        .unwrap_or_else(|error| panic!("{error}"));
+    compare_snapshots(&seams, &reference.seams, SEAM_STARTS)
+        .unwrap_or_else(|error| panic!("{error}"));
+    assert_aligned_to_input(&audio.samples, &pcm);
+
+    // Confirm that the tolerance catches a one-frame shift in a real stem.
+    let mut shifted = pcm[3].clone();
+    shifted.rotate_left(2);
+    let mut shifted_snapshot = actual;
+    shifted_snapshot[3] = snapshot(&shifted, REGIONS, STRIDE);
+    assert!(compare_snapshots(&shifted_snapshot, &reference.regions, REGIONS).is_err());
+}
