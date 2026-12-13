@@ -1,8 +1,9 @@
 #![cfg(not(feature = "engine-mock"))]
 
-use std::{f64::consts::TAU, path::Path, process::Command};
+use std::{f64::consts::TAU, path::Path, process::Command, time::Instant};
 use stem_splitter_core::{
-    core::audio::write_audio, ensure_model, io::crypto::verify_sha256, AudioData,
+    core::audio::write_audio, ensure_model, io::crypto::verify_sha256, split_file,
+    split_file_range, AudioData, SplitOptions, SplitResult,
 };
 
 const MANIFEST_URL: &str = "https://huggingface.co/gentij/htdemucs-ort/resolve/e658666494d741b77fdc0e95d223d541d3dc3a36/manifest.json";
@@ -25,6 +26,9 @@ const SEAM_RADIUS: usize = 8;
 const SEAM_STARTS: [usize; 2] = [HOP - SEAM_RADIUS, 2 * HOP - SEAM_RADIUS];
 const SEAM_POINTS: usize = 2 * SEAM_RADIUS + 1;
 const STEMS: [&str; 4] = ["vocals", "drums", "bass", "other"];
+const RANGE_START: u64 = SAMPLE_RATE as u64 * 6 + 1_237;
+const RANGE_END: u64 = RANGE_START + SAMPLE_RATE as u64 * 15;
+const TIMING_FRAMES: usize = SAMPLE_RATE as usize * 32;
 type StemSnapshot<const R: usize, const P: usize> = [[[i16; 2]; P]; R];
 type Snapshot<const R: usize, const P: usize> = [StemSnapshot<R, P>; STEMS.len()];
 
@@ -37,8 +41,12 @@ struct CpuReference {
 // A deterministic, non-silent stereo mix: different channel balances, pitched
 // material and transients. No external recording or separate fixture download.
 fn reference_input() -> AudioData {
-    let mut samples = Vec::with_capacity(FRAMES * 2);
-    for i in 0..FRAMES {
+    synthetic_input(FRAMES)
+}
+
+fn synthetic_input(frames: usize) -> AudioData {
+    let mut samples = Vec::with_capacity(frames * 2);
+    for i in 0..frames {
         let t = i as f64 / f64::from(SAMPLE_RATE);
         let tone = |hz: f64| (TAU * hz * t).sin();
         let pulse = (t * 2.5).fract() / 2.5;
@@ -61,7 +69,7 @@ fn reference_input() -> AudioData {
     }
 }
 
-fn read_stem(path: &Path) -> Vec<i16> {
+fn read_stem(path: &Path, expected_frames: usize) -> Vec<i16> {
     let reader = hound::WavReader::open(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     assert_eq!(reader.spec().sample_rate, SAMPLE_RATE);
     assert_eq!(reader.spec().channels, 2);
@@ -71,8 +79,23 @@ fn read_stem(path: &Path) -> Vec<i16> {
         .into_samples()
         .map(|sample| sample.unwrap())
         .collect();
-    assert_eq!(pcm.len(), FRAMES * 2, "wrong duration: {}", path.display());
+    assert_eq!(
+        pcm.len(),
+        expected_frames * 2,
+        "wrong duration: {}",
+        path.display()
+    );
     pcm
+}
+
+fn read_result(result: &SplitResult, expected_frames: usize) -> [Vec<i16>; STEMS.len()] {
+    let paths = [
+        Path::new(&result.vocals_path),
+        Path::new(&result.drums_path),
+        Path::new(&result.bass_path),
+        Path::new(&result.other_path),
+    ];
+    paths.map(|path| read_stem(path, expected_frames))
 }
 
 fn snapshot<const R: usize, const P: usize>(
@@ -229,7 +252,7 @@ fn real_model_cpu_matches_reference() {
         String::from_utf8_lossy(&split.stderr)
     );
 
-    let pcm = STEMS.map(|stem| read_stem(&output.join(format!("reference_{stem}.wav"))));
+    let pcm = STEMS.map(|stem| read_stem(&output.join(format!("reference_{stem}.wav")), FRAMES));
     let reference = reference_snapshot();
     let actual = pcm
         .each_ref()
@@ -249,4 +272,100 @@ fn real_model_cpu_matches_reference() {
     let mut shifted_snapshot = actual;
     shifted_snapshot[3] = snapshot(&shifted, REGIONS, STRIDE);
     assert!(compare_snapshots(&shifted_snapshot, &reference.regions, REGIONS).is_err());
+}
+
+#[test]
+#[ignore = "real CPU range inference and timing; downloads the pinned artifact on a cache miss"]
+fn real_model_cpu_range_matches_full_split_and_measures_warm_latency() {
+    const CHILD: &str = "STEMMER_TEST_REAL_CPU_RANGE_CHILD";
+    // Set provider and thread options in a fresh process without changing the
+    // parent test harness environment. Both timed calls reuse one warm engine.
+    if std::env::var_os(CHILD).is_none() {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "real_model_cpu_range_matches_full_split_and_measures_warm_latency",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("STEMMER_FORCE_CPU", "1")
+            .env_remove("STEMMER_EP_FORCE")
+            .env_remove("STEMMER_EP_DISABLE")
+            .env_remove("STEMMER_EP_CACHE_RESET")
+            .env("STEMMER_ORT_INTRA_THREADS", "4")
+            .env("STEMMER_ORT_INTER_THREADS", "1")
+            .env("STEMMER_ORT_PARALLEL", "0")
+            .env("RAYON_NUM_THREADS", "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "range test subprocess failed:\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        eprint!("{}", String::from_utf8_lossy(&output.stderr));
+        return;
+    }
+
+    let handle = ensure_model("htdemucs_ort_v1", Some(MANIFEST_URL)).unwrap();
+    assert!(
+        verify_sha256(&handle.local_path, MODEL_SHA256).unwrap(),
+        "unexpected baseline artifact: {}",
+        handle.local_path.display()
+    );
+    assert_eq!(handle.manifest.hop, HOP);
+    assert_eq!(handle.manifest.sample_rate, SAMPLE_RATE);
+
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("range_timing.wav");
+    write_audio(input.to_str().unwrap(), &synthetic_input(TIMING_FRAMES)).unwrap();
+
+    let options = |name: &str| SplitOptions {
+        output_dir: dir.path().join(name).to_string_lossy().into_owned(),
+        model_name: "htdemucs_ort_v1".into(),
+        manifest_url_override: Some(MANIFEST_URL.into()),
+    };
+
+    // Warm the engine with one inference window before both measurements.
+    split_file_range(input.to_str().unwrap(), 0..1, options("warmup")).unwrap();
+
+    let full_start = Instant::now();
+    let full = split_file(input.to_str().unwrap(), options("timed-full")).unwrap();
+    let full_elapsed = full_start.elapsed();
+
+    let range_start = Instant::now();
+    let ranged = split_file_range(
+        input.to_str().unwrap(),
+        RANGE_START..RANGE_END,
+        options("timed-range"),
+    )
+    .unwrap();
+    let range_elapsed = range_start.elapsed();
+
+    let full_pcm = read_result(&full, TIMING_FRAMES);
+    let range_frames = (RANGE_END - RANGE_START) as usize;
+    let range_pcm = read_result(&ranged, range_frames);
+    for (stem, (full_samples, range_samples)) in full_pcm.iter().zip(&range_pcm).enumerate() {
+        let start = RANGE_START as usize * 2;
+        let end = RANGE_END as usize * 2;
+        let expected = &full_samples[start..end];
+        if let Some(index) = range_samples.iter().zip(expected).position(|(a, b)| a != b) {
+            panic!(
+                "{} differs from the full split at output frame {}, channel {}: {} != {}",
+                STEMS[stem],
+                index / 2,
+                index % 2,
+                range_samples[index],
+                expected[index]
+            );
+        }
+    }
+
+    eprintln!(
+        "warm CPU split latency (4 ORT intra-op threads): full 32s = {:.3}s, range 15s = {:.3}s",
+        full_elapsed.as_secs_f64(),
+        range_elapsed.as_secs_f64()
+    );
 }

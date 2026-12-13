@@ -12,7 +12,9 @@ use tempfile::tempdir;
 use hound;
 use stem_splitter_core::core::audio::write_audio;
 use stem_splitter_core::core::splitter::split_file;
-use stem_splitter_core::{set_split_progress_callback, AudioData, SplitOptions, SplitProgress};
+use stem_splitter_core::{
+    set_split_progress_callback, split_file_range, AudioData, SplitOptions, SplitProgress,
+};
 
 // Compute hex sha256 for arbitrary bytes
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -55,14 +57,19 @@ fn split_file_preserves_duration_and_alignment_across_sample_rates() {
     let out_dir = tmp.path().join("out");
     fs::create_dir_all(&out_dir).unwrap();
     let saw_chunk = Arc::new(AtomicBool::new(false));
+    let chunk_progress = Arc::new(Mutex::new(Vec::new()));
     let finished = Arc::new(AtomicUsize::new(0));
     let late_collision = Arc::new(Mutex::new(None::<std::path::PathBuf>));
     set_split_progress_callback({
         let out_dir = out_dir.clone();
         let saw_chunk = Arc::clone(&saw_chunk);
+        let chunk_progress = Arc::clone(&chunk_progress);
         let finished = Arc::clone(&finished);
         let late_collision = Arc::clone(&late_collision);
         move |progress| {
+            if let SplitProgress::Chunks { done, total, .. } = progress {
+                chunk_progress.lock().unwrap().push((done, total));
+            }
             if matches!(progress, SplitProgress::Chunks { .. })
                 && !saw_chunk.swap(true, Ordering::Relaxed)
             {
@@ -201,6 +208,71 @@ fn split_file_preserves_duration_and_alignment_across_sample_rates() {
         }
     }
     assert!(saw_chunk.load(Ordering::Relaxed));
+
+    let range_input = tmp.path().join("in_48000_9601.wav");
+    let input = range_input.to_str().unwrap();
+    let read_pcm = |path| {
+        let reader = hound::WavReader::open(path).unwrap();
+        assert_eq!(reader.spec().sample_rate, 44_100);
+        assert_eq!(reader.spec().channels, 2);
+        reader
+            .into_samples::<i16>()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    };
+    // Source endpoints are rounded independently onto the 44.1 kHz timeline.
+    // The first case skips the initial hop and crosses a seam; the second ends at EOF.
+    for (range, expected, expected_progress) in [
+        (3001..5660, 2757..5200, &[(1, 2), (2, 2)][..]),
+        (9600..9601, 8820..8821, &[(1, 1)][..]),
+    ] {
+        let preview_dir = tmp.path().join(format!("preview-{}", range.start));
+        let preview_opts = SplitOptions {
+            output_dir: preview_dir.to_str().unwrap().into(),
+            ..opts.clone()
+        };
+        chunk_progress.lock().unwrap().clear();
+        let preview = split_file_range(input, range, preview_opts).unwrap();
+        assert_eq!(*chunk_progress.lock().unwrap(), expected_progress);
+        for (stem, path) in [
+            ("vocals", preview.vocals_path),
+            ("drums", preview.drums_path),
+            ("bass", preview.bass_path),
+            ("other", preview.other_path),
+        ] {
+            assert_eq!(
+                std::path::Path::new(&path).parent(),
+                Some(preview_dir.as_path())
+            );
+            let full = read_pcm(out_dir.join(format!("in_48000_9601_{stem}.wav")));
+            assert_eq!(
+                read_pcm(path.into()),
+                full[2 * expected.start..2 * expected.end],
+                "{stem} range was not an exactly aligned crop"
+            );
+        }
+    }
+
+    let invalid_dir = tmp.path().join("invalid-preview");
+    for (range, reason) in [
+        (5..5, "start must be before"),
+        (std::ops::Range { start: 6, end: 5 }, "start must be before"),
+        (9601..9602, "outside"),
+        (0..u64::MAX, "outside"),
+        (6..7, "no frames"),
+    ] {
+        let err = split_file_range(
+            input,
+            range,
+            SplitOptions {
+                output_dir: invalid_dir.to_str().unwrap().into(),
+                ..opts.clone()
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains(reason), "{err}");
+        assert!(!invalid_dir.exists());
+    }
 
     let first_input = tmp.path().join("in_44100_8000.wav");
     let original_stem = out_dir.join("in_44100_8000_vocals.wav");

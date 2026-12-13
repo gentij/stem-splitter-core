@@ -225,6 +225,23 @@ On Unix the staging directory is created with mode `0700`, and the final WAVs
 honor the usual umask. Staging can inherit access control lists from the output
 folder; choose a restricted output folder if other local users must not have access.
 
+### `split_file_range(input_path: &str, range: Range<u64>, opts: SplitOptions) -> Result<SplitResult>`
+
+Split only a section of an audio file. Pass `start..end` as decoded source
+frames (not interleaved samples), with `start` inclusive and `end` exclusive.
+For example, on a 48 kHz source, `480_000..1_200_000` selects 10–25 seconds.
+Endpoints are rounded independently to the nearest frame at the model rate
+(44.1 kHz), so the first output frame corresponds to the selected start.
+Empty, reversed, out-of-bounds, and selections that round to zero output
+frames are rejected.
+
+Inference runs only the contributing windows on the original track's hop
+grid. Those windows keep the same surrounding audio they see in a full split;
+only samples inside the selection are written. Decoding and resampling still
+process the whole input, so they can affect preview latency on long tracks.
+Use a dedicated `output_dir` for previews: stem names and no-overwrite
+behavior are the same as for `split_file`.
+
 ### `SplitOptions`
 
 Configuration struct for the separation process.
@@ -265,7 +282,7 @@ pub struct SplitResult {
 
 Pre-loads and caches a model for faster subsequent splits.
 
-The process keeps one engine session. Repeating `prepare_model` or `split_file`
+The process keeps one engine session. Repeating `prepare_model`, `split_file`, or `split_file_range`
 with the same model path, manifest, and execution settings reuses it. Start a
 new process to switch models, load a refreshed manifest, or change execution-provider
 or threading settings. Provider-cache reset and probing only happen on initialization.

@@ -9,15 +9,20 @@ use std::sync::{Arc, RwLock};
 
 use crate::types::AudioData;
 
+// Nearest frame on the resampled timeline; unlike a buffer length, a
+// position can round to zero.
+pub(crate) fn resampled_frame_index(input_frame: usize, input_rate: u32, output_rate: u32) -> u128 {
+    (input_frame as u128 * u128::from(output_rate) + u128::from(input_rate / 2))
+        / u128::from(input_rate)
+}
+
 fn resampled_frame_count(
     input_frames: usize,
     input_rate: u32,
     output_rate: u32,
     max_output_frames: usize,
 ) -> Result<usize> {
-    let frames = ((input_frames as u128 * u128::from(output_rate) + u128::from(input_rate / 2))
-        / u128::from(input_rate))
-    .max(1);
+    let frames = resampled_frame_index(input_frames, input_rate, output_rate).max(1);
     ensure!(
         frames <= max_output_frames as u128,
         "Audio exceeds the output limit of {max_output_frames} frames at {output_rate} Hz"
