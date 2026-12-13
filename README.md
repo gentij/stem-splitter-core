@@ -464,6 +464,19 @@ cargo test model_manager
 cargo test -- --nocapture
 ```
 
+#### Real-model CPU baseline
+
+```bash
+cargo test --locked --release --no-default-features --test real_model_cpu -- --ignored
+```
+
+This opt-in test runs the real HTDemucs model on CPU through the CLI. It uses a
+generated stereo clip spanning two inference-window boundaries, and checks the
+format, duration, and waveform of each named stem. The model's manifest revision
+and SHA-256 are pinned; the first run may need to download the ~200 MB model.
+The normal test suite doesn't run this check or download the model. See the
+[fixture notes](tests/fixtures/README.md) for reference provenance.
+
 ### Building
 
 ```bash
