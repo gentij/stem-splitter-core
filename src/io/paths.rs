@@ -22,7 +22,8 @@ pub fn ep_probe_cache_file() -> Result<PathBuf> {
     let proj = ProjectDirs::from("dev", "StemSplitter", "stem-splitter-core")
         .ok_or(StemError::CacheDirUnavailable)?;
     let mut p = PathBuf::from(proj.cache_dir());
-    p.push("ep_probe_success_v1.json");
+    // Older entries could come from CPU sessions after a silent EP registration failure.
+    p.push("ep_probe_success_v2.json");
     Ok(p)
 }
 

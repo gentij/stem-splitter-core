@@ -491,10 +491,14 @@ cargo build --release
 
 ## GPU Acceleration & Performance Tuning
 
-GPU acceleration is enabled by default. The library automatically selects the
-best execution provider available on the current machine, validates provider
-output during early inference, and falls back if a provider is unavailable or
-unhealthy.
+Auto mode tries execution providers in the order below. If registration or
+session setup fails, or the session fails its startup probe, auto mode tries the
+next candidate. The library uses this list rather than inheriting providers
+configured on the process-wide ONNX Runtime environment.
+
+A registered provider and a passing probe mean the session is usable, not that
+the provider ran any particular part of the model. Graph placement is not
+reported, and ONNX Runtime can still assign some or all nodes to CPU.
 
 In internal testing, the current runtime improvements delivered up to roughly
 40% faster end-to-end split times, depending on hardware, OS, and provider.
@@ -514,7 +518,7 @@ Notes:
 ### Common Controls
 
 - `STEMMER_FORCE_CPU=1` — force CPU-only mode
-- `STEMMER_EP_FORCE=cpu|cuda|coreml|directml|onednn|xnnpack` — force a specific provider; fails if unavailable or unhealthy
+- `STEMMER_EP_FORCE=cpu|cuda|coreml|directml|onednn|xnnpack` — require the requested provider; fails on unavailability, registration or session setup errors, or a failed probe. It does not require every node to run on that provider.
 - `STEMMER_EP_DISABLE=coreml,directml,...` — disable one or more providers from auto mode
 - `DEBUG_STEMS=1` — print provider selection, fallback, and health diagnostics
 - `STEMMER_EP_CACHE_BYPASS=1` — ignore remembered unhealthy providers for one run

@@ -291,6 +291,7 @@ fn commit_cpu_session(model_path: &std::path::Path, config: &EngineConfig) -> Re
         .with_intra_threads(threading.intra_threads)?
         .with_inter_threads(threading.inter_threads)?
         .with_parallel_execution(threading.parallel_execution)?
+        .with_no_environment_execution_providers()?
         .commit_from_file(model_path)?)
 }
 
@@ -315,7 +316,11 @@ fn commit_ep_session(
         .with_intra_threads(threading.intra_threads)?
         .with_inter_threads(threading.inter_threads)?
         .with_parallel_execution(threading.parallel_execution)?
-        .with_execution_providers(vec![provider])?;
+        .with_no_environment_execution_providers()?
+        // Let our selection logic handle registration errors instead of letting
+        // ort silently build a CPU-only session for this candidate.
+        .with_execution_providers([provider.error_on_failure()])
+        .map_err(|e| anyhow!("{} registration failed: {e}", kind.label()))?;
 
     if matches!(kind, ep::EpKind::Xnnpack) {
         builder = builder
@@ -514,11 +519,12 @@ fn build_engine(identity: &EngineIdentity) -> Result<EngineState> {
     })?;
 
     let config = &identity.config;
+    ep_cache::maybe_reset_from_env()?;
     let selected = ep::create_best_session(
         &identity.model_path,
         config.available_threads.get(),
         &config.providers,
-        config.xnnpack_threads(),
+        |kind| ep::try_build_execution_provider(kind, &config.providers, config.xnnpack_threads()),
         |path, _| commit_cpu_session(path, config),
         |path, _, kind, provider| commit_ep_session(path, config, kind, provider),
         probe_session_health,
@@ -675,17 +681,23 @@ pub fn run_window_demucs(left: &[f32], right: &[f32]) -> Result<Array3<f32>> {
     let engine = ENGINE
         .get()
         .ok_or_else(|| anyhow!("engine::preload() must be called before inference"))?;
-    let mut ran_on = ep::EpKind::Cpu;
+    let mut session_provider = ep::EpKind::Cpu;
 
-    match run_window_demucs_once(&engine.state, left, right, debug_enabled, &mut ran_on) {
+    match run_window_demucs_once(
+        &engine.state,
+        left,
+        right,
+        debug_enabled,
+        &mut session_provider,
+    ) {
         Ok(out) => Ok(out),
         Err(e) => {
             let error_text = e.to_string();
             let config = &engine.identity.config;
             let mut runtime = engine.state.runtime.lock().expect("session poisoned");
-            // If an older GPU window failed after another caller switched to CPU,
-            // retry that window on the CPU session that is already active.
-            let fallback_already_used = ran_on == ep::EpKind::Cpu
+            // If a window from the previous session failed after another caller
+            // switched to CPU, retry it on the CPU session that is already active.
+            let fallback_already_used = session_provider == ep::EpKind::Cpu
                 || (runtime.fallback_attempted && runtime.kind != ep::EpKind::Cpu);
 
             match runtime_fallback_decision(
@@ -748,7 +760,13 @@ pub fn run_window_demucs(left: &[f32], right: &[f32]) -> Result<Array3<f32>> {
             }
             drop(runtime);
 
-            match run_window_demucs_once(&engine.state, left, right, debug_enabled, &mut ran_on) {
+            match run_window_demucs_once(
+                &engine.state,
+                left,
+                right,
+                debug_enabled,
+                &mut session_provider,
+            ) {
                 Ok(out) => {
                     if debug_enabled {
                         eprintln!("✅ Runtime fallback succeeded: CPU is now active");
@@ -772,7 +790,7 @@ fn run_window_demucs_once(
     left: &[f32],
     right: &[f32],
     debug_enabled: bool,
-    ran_on: &mut ep::EpKind,
+    session_provider: &mut ep::EpKind,
 ) -> Result<Array3<f32>> {
     let perf_enabled = engine.perf_enabled;
     let total_start = perf_enabled.then(Instant::now);
@@ -789,7 +807,7 @@ fn run_window_demucs_once(
             perf.lock_wait_ns += start.elapsed().as_nanos();
         }
 
-        *ran_on = runtime.kind;
+        *session_provider = runtime.kind;
         let io_spec = runtime.io_spec;
         let (out_time, out_freq) = run_demucs_raw_from_inputs(
             &mut runtime.session,
@@ -962,6 +980,76 @@ mod preload_tests {
 #[cfg(test)]
 mod runtime_policy_tests {
     use super::*;
+
+    fn select_with_registration_failures(
+        forced: Option<&str>,
+        attempts: &mut Vec<ep::EpKind>,
+    ) -> Result<ep::SelectedSession> {
+        let attempts = std::cell::RefCell::new(attempts);
+        // ONNX IR 8 / opset 13: one float[1] Identity from x to y. A valid CPU
+        // model is essential: swallowing the EP error used to load it successfully.
+        let model = b"\x08\x08:>\x0a\x10\x0a\x01x\x12\x01y\x22\x08Identity\
+            \x12\x08identityZ\x0f\x0a\x01x\x12\x0a\x0a\x08\x08\x01\x12\x04\x0a\x02\x08\x01\
+            b\x0f\x0a\x01y\x12\x0a\x0a\x08\x08\x01\x12\x04\x0a\x02\x08\x01B\x02\x10\x0d";
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("identity.onnx");
+        std::fs::write(&path, model).unwrap();
+        let config = EngineConfig {
+            providers: ep::ProviderOptions::for_registration_test(forced),
+            available_threads: NonZeroUsize::MIN,
+            intra_threads: None,
+            inter_threads: 1,
+            parallel_execution: false,
+        };
+        ep::create_best_session(
+            &path,
+            1,
+            &config.providers,
+            |_| {
+                // This crate does not enable ort's TensorRT feature. Its dispatch
+                // returns a registration error without needing accelerator hardware.
+                Ok(ort::execution_providers::TensorRT::default().build())
+            },
+            |path, _| {
+                assert!(forced.is_none(), "forced failure must not try CPU");
+                attempts.borrow_mut().push(ep::EpKind::Cpu);
+                commit_cpu_session(path, &config)
+            },
+            |path, _, kind, provider| {
+                attempts.borrow_mut().push(kind);
+                commit_ep_session(path, &config, kind, provider)
+            },
+            |_| panic!("failed registrations must not reach the probe"),
+        )
+    }
+
+    #[test]
+    fn forced_provider_registration_failure_is_returned() {
+        let mut attempts = Vec::new();
+        let Err(err) = select_with_registration_failures(Some("cuda"), &mut attempts) else {
+            panic!("forced registration failure was accepted");
+        };
+        let message = err.to_string();
+        assert!(message.contains("forced execution provider 'cuda'"));
+        assert!(message.contains("registration failed"), "{message}");
+        assert_eq!(attempts, [ep::EpKind::Cuda]);
+    }
+
+    #[test]
+    fn auto_registration_failures_try_remaining_candidates_and_then_cpu() {
+        let mut attempts = Vec::new();
+        let selected = select_with_registration_failures(None, &mut attempts).unwrap();
+        assert_eq!(selected.kind, ep::EpKind::Cpu);
+        assert_eq!(
+            attempts,
+            [
+                ep::EpKind::Cuda,
+                ep::EpKind::OneDNN,
+                ep::EpKind::Xnnpack,
+                ep::EpKind::Cpu
+            ]
+        );
+    }
 
     #[test]
     fn fallback_retries_on_cpu_when_near_silent_and_not_forced() {
