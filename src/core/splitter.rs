@@ -1,13 +1,13 @@
 use crate::{
     core::{
         audio::{read_audio, sample_to_i16, wav_writer_for_file, WavWriter, MAX_STEREO_WAV_FRAMES},
-        dsp::resample_audio,
+        dsp::{resample_audio, resampled_frame_index},
         engine,
     },
     error::Result,
     io::progress::{emit_split_progress, SplitProgress},
     model::model_manager::ensure_model,
-    types::{ModelManifest, SplitOptions, SplitResult},
+    types::{AudioData, ModelManifest, SplitOptions, SplitResult},
 };
 
 #[cfg(unix)]
@@ -16,6 +16,7 @@ use std::{
     collections::HashMap,
     fs,
     io::ErrorKind,
+    ops::Range,
     path::{Path, PathBuf},
 };
 use tempfile::TempPath;
@@ -209,6 +210,41 @@ pub(crate) fn validate_manifest(manifest: &ModelManifest) -> Result<()> {
 }
 
 pub fn split_file(input_path: &str, opts: SplitOptions) -> Result<SplitResult> {
+    split_file_impl(input_path, opts, None)
+}
+
+/// Split a half-open range (`start..end`) in decoded source frames, before
+/// resampling. Endpoints are rounded independently onto the model's timeline.
+/// Empty, reversed, out-of-bounds, or sub-frame selections are errors.
+///
+/// Only windows that contribute to the selection are inferred, using the
+/// original track's window grid and audio context. Input is still decoded and
+/// resampled in full. Use a separate `opts.output_dir` for preview artifacts.
+pub fn split_file_range(
+    input_path: &str,
+    range: Range<u64>,
+    opts: SplitOptions,
+) -> Result<SplitResult> {
+    if range.start >= range.end {
+        return Err(anyhow::anyhow!("Range start must be before its end").into());
+    }
+    split_file_impl(input_path, opts, Some(range))
+}
+
+fn read_split_audio(input_path: &str) -> Result<AudioData> {
+    emit_split_progress(SplitProgress::Stage("read_audio"));
+    let audio = read_audio(input_path)?;
+    if audio_frame_count(&audio.samples, audio.channels) == 0 {
+        return Err(anyhow::anyhow!("Empty audio").into());
+    }
+    Ok(audio)
+}
+
+fn split_file_impl(
+    input_path: &str,
+    opts: SplitOptions,
+    source_range: Option<Range<u64>>,
+) -> Result<SplitResult> {
     let output_dir = Path::new(&opts.output_dir);
     let output_root = std::path::absolute(if opts.output_dir.is_empty() {
         Path::new(".")
@@ -217,6 +253,25 @@ pub fn split_file(input_path: &str, opts: SplitOptions) -> Result<SplitResult> {
     })?;
     let output_paths = build_output_paths(input_path, output_dir);
     ensure_targets_vacant(&build_output_paths(input_path, &output_root))?;
+
+    // Reject out-of-bounds previews before resolving the model. Keep the
+    // existing full split's initialization and progress stages in order.
+    let range_audio = if let Some(range) = source_range {
+        let audio = read_split_audio(input_path)?;
+        let frames = audio_frame_count(&audio.samples, audio.channels);
+        if range.end > frames as u64 {
+            return Err(anyhow::anyhow!(
+                "Range {}..{} is outside the decoded input ({} frames)",
+                range.start,
+                range.end,
+                frames
+            )
+            .into());
+        }
+        Some((audio, range.start as usize..range.end as usize))
+    } else {
+        None
+    };
 
     emit_split_progress(SplitProgress::Stage("resolve_model"));
     let handle = ensure_model(&opts.model_name, opts.manifest_url_override.as_deref())?;
@@ -227,13 +282,37 @@ pub fn split_file(input_path: &str, opts: SplitOptions) -> Result<SplitResult> {
     let mf = engine::manifest();
     validate_manifest(mf)?;
 
-    emit_split_progress(SplitProgress::Stage("read_audio"));
-    let audio = read_audio(input_path)?;
-    if audio_frame_count(&audio.samples, audio.channels) == 0 {
-        return Err(anyhow::anyhow!("Empty audio").into());
-    }
+    let (audio, range) = match range_audio {
+        Some((audio, range)) => (audio, Some(range)),
+        None => (read_split_audio(input_path)?, None),
+    };
+    let source_frames = audio_frame_count(&audio.samples, audio.channels);
+    let source_rate = audio.sample_rate;
     let audio = resample_audio(audio, mf.sample_rate, MAX_STEREO_WAV_FRAMES)?;
     let n = audio_frame_count(&audio.samples, audio.channels);
+    let selection = if let Some(range) = range {
+        // Bounds were checked on the source timeline and the entire resampled
+        // buffer fits in usize, so the mapped offsets fit as well.
+        let to_frame = |i| resampled_frame_index(i, source_rate, mf.sample_rate) as usize;
+        let start = to_frame(range.start);
+        let end = if range.end == source_frames {
+            // A nonempty input that rounds below one frame retains one frame
+            // at EOF, just as in a full export.
+            n
+        } else {
+            to_frame(range.end)
+        };
+        if start >= end {
+            return Err(anyhow::anyhow!(
+                "Selected range contains no frames at {} Hz",
+                mf.sample_rate
+            )
+            .into());
+        }
+        start..end
+    } else {
+        0..n
+    };
 
     let win = mf.window;
     let hop = mf.hop;
@@ -274,13 +353,14 @@ pub fn split_file(input_path: &str, opts: SplitOptions) -> Result<SplitResult> {
     let mut right_raw = vec![0f32; win];
     let mut stem_outputs: Vec<StemOutput> = Vec::new();
 
-    let mut pos = 0usize;
-    let mut chunk_done = 0usize;
-    let total_chunks = if n <= hop { 1 } else { (n - 1) / hop + 1 };
-    let mut first_chunk = true;
+    // Keep the same hop grid as a full split. A window reads through its
+    // normal end (past the requested end when possible), and only its
+    // intersection with the selection is written.
+    let first_pos = selection.start / hop * hop;
+    let total_chunks = (selection.end - first_pos).div_ceil(hop);
 
     emit_split_progress(SplitProgress::Stage("infer"));
-    while pos < n {
+    for (chunk_index, pos) in (first_pos..selection.end).step_by(hop).enumerate() {
         fill_stereo_window(
             &audio.samples,
             audio.channels,
@@ -292,14 +372,17 @@ pub fn split_file(input_path: &str, opts: SplitOptions) -> Result<SplitResult> {
         let out = engine::run_window_demucs(&left_raw, &right_raw)?;
         let (stems_count, _, t_out) = (out.shape()[0], out.shape()[1], out.shape()[2]);
 
-        if first_chunk {
+        if chunk_index == 0 {
             stem_outputs = build_stem_outputs(&names, stems_count, mf.sample_rate, staging.path())?;
-            first_chunk = false;
         }
 
-        let copy_len = hop.min(t_out).min(n - pos);
+        let copy_start = selection.start.saturating_sub(pos);
+        let copy_end = hop.min(selection.end - pos);
+        if t_out < copy_end {
+            return Err(anyhow::anyhow!("Inference returned fewer frames than needed").into());
+        }
         for stem_output in &mut stem_outputs {
-            for i in 0..copy_len {
+            for i in copy_start..copy_end {
                 stem_output
                     .writer
                     .write_sample(sample_to_i16(out[(stem_output.stem_idx, 0, i)]))
@@ -311,17 +394,12 @@ pub fn split_file(input_path: &str, opts: SplitOptions) -> Result<SplitResult> {
             }
         }
 
-        chunk_done += 1;
+        let chunk_done = chunk_index + 1;
         emit_split_progress(SplitProgress::Chunks {
             done: chunk_done,
             total: total_chunks,
             percent: chunk_done as f32 / total_chunks as f32 * 100.0,
         });
-
-        if pos + hop >= n {
-            break;
-        }
-        pos += hop;
     }
 
     emit_split_progress(SplitProgress::Stage("write_stems"));
