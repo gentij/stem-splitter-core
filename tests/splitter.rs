@@ -13,7 +13,8 @@ use hound;
 use stem_splitter_core::core::audio::write_audio;
 use stem_splitter_core::core::splitter::split_file;
 use stem_splitter_core::{
-    set_split_progress_callback, split_file_range, AudioData, SplitOptions, SplitProgress,
+    extract_file, set_split_progress_callback, split_file_range, AudioData, SplitOptions,
+    SplitProgress, Stem,
 };
 
 // Compute hex sha256 for arbitrary bytes
@@ -58,17 +59,31 @@ fn split_file_preserves_duration_and_alignment_across_sample_rates() {
     fs::create_dir_all(&out_dir).unwrap();
     let saw_chunk = Arc::new(AtomicBool::new(false));
     let chunk_progress = Arc::new(Mutex::new(Vec::new()));
+    let writing_progress = Arc::new(Mutex::new(Vec::new()));
     let finished = Arc::new(AtomicUsize::new(0));
     let late_collision = Arc::new(Mutex::new(None::<std::path::PathBuf>));
     set_split_progress_callback({
         let out_dir = out_dir.clone();
         let saw_chunk = Arc::clone(&saw_chunk);
         let chunk_progress = Arc::clone(&chunk_progress);
+        let writing_progress = Arc::clone(&writing_progress);
         let finished = Arc::clone(&finished);
         let late_collision = Arc::clone(&late_collision);
         move |progress| {
             if let SplitProgress::Chunks { done, total, .. } = progress {
                 chunk_progress.lock().unwrap().push((done, total));
+            }
+            if let SplitProgress::Writing {
+                ref stem,
+                done,
+                total,
+                percent,
+            } = progress
+            {
+                writing_progress
+                    .lock()
+                    .unwrap()
+                    .push((stem.clone(), done, total, percent));
             }
             if matches!(progress, SplitProgress::Chunks { .. })
                 && !saw_chunk.swap(true, Ordering::Relaxed)
@@ -252,6 +267,79 @@ fn split_file_preserves_duration_and_alignment_across_sample_rates() {
             );
         }
     }
+
+    let extracts_dir = tmp.path().join("extracts");
+    fs::create_dir(&extracts_dir).unwrap();
+    let omitted = extracts_dir.join("in_48000_9601_frames-3001-5660_drums.wav");
+    fs::write(&omitted, b"not part of this job").unwrap();
+    let extract_opts = SplitOptions {
+        output_dir: extracts_dir.to_str().unwrap().into(),
+        ..opts.clone()
+    };
+    chunk_progress.lock().unwrap().clear();
+    writing_progress.lock().unwrap().clear();
+    let exports = extract_file(
+        input,
+        Some(3001..5660),
+        &[Stem::Bass, Stem::Vocals],
+        extract_opts.clone(),
+    )
+    .unwrap();
+    assert_eq!(*chunk_progress.lock().unwrap(), [(1, 2), (2, 2)]);
+    assert_eq!(
+        *writing_progress.lock().unwrap(),
+        [("bass".into(), 1, 2, 50.0), ("vocals".into(), 2, 2, 100.0),]
+    );
+    assert_eq!(
+        exports.iter().map(|export| export.stem).collect::<Vec<_>>(),
+        [Stem::Bass, Stem::Vocals]
+    );
+    for (export, stem) in exports.into_iter().zip(["bass", "vocals"]) {
+        assert_eq!(
+            std::path::Path::new(&export.path),
+            extracts_dir.join(format!("in_48000_9601_frames-3001-5660_{stem}.wav"))
+        );
+        let full = read_pcm(out_dir.join(format!("in_48000_9601_{stem}.wav")));
+        assert_eq!(read_pcm(export.path.into()), full[2 * 2757..2 * 5200]);
+    }
+    assert_eq!(fs::read(&omitted).unwrap(), b"not part of this job");
+    assert_eq!(fs::read_dir(&extracts_dir).unwrap().count(), 3);
+
+    let second =
+        extract_file(input, Some(9600..9601), &[Stem::Bass], extract_opts.clone()).unwrap();
+    assert_eq!(second.len(), 1);
+    assert!(second[0]
+        .path
+        .ends_with("in_48000_9601_frames-9600-9601_bass.wav"));
+    let whole = extract_file(input, None, &[Stem::Bass], extract_opts.clone()).unwrap();
+    let whole_path = extracts_dir.join("in_48000_9601_bass.wav");
+    assert_eq!(std::path::Path::new(&whole[0].path), whole_path);
+    assert_eq!(
+        read_pcm(whole_path),
+        read_pcm(out_dir.join("in_48000_9601_bass.wav"))
+    );
+    let err =
+        extract_file(input, Some(3001..5660), &[Stem::Bass], extract_opts.clone()).unwrap_err();
+    assert!(err.to_string().contains("Stem output already exists"));
+
+    let collision = extracts_dir.join("in_48000_9601_frames-4000-4200_bass.wav");
+    *late_collision.lock().unwrap() = Some(collision.clone());
+    let err = extract_file(
+        input,
+        Some(4000..4200),
+        &[Stem::Other, Stem::Bass],
+        extract_opts,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("Could not publish stem"));
+    assert_eq!(
+        fs::read(&collision).unwrap(),
+        b"created by another exporter"
+    );
+    assert!(!extracts_dir
+        .join("in_48000_9601_frames-4000-4200_other.wav")
+        .exists());
+    assert_eq!(fs::read_dir(&extracts_dir).unwrap().count(), 6);
 
     let invalid_dir = tmp.path().join("invalid-preview");
     for (range, reason) in [

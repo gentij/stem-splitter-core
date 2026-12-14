@@ -7,13 +7,12 @@ use crate::{
     error::Result,
     io::progress::{emit_split_progress, SplitProgress},
     model::model_manager::ensure_model,
-    types::{AudioData, ModelManifest, SplitOptions, SplitResult},
+    types::{AudioData, ModelManifest, SplitOptions, SplitResult, Stem, StemExport},
 };
 
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::{
-    collections::HashMap,
     fs,
     io::ErrorKind,
     ops::Range,
@@ -21,7 +20,56 @@ use std::{
 };
 use tempfile::TempPath;
 
-const STEM_NAMES: [&str; 4] = ["vocals", "drums", "bass", "other"];
+#[derive(Clone, Copy)]
+enum ExportSelection<'a> {
+    All,
+    Selected(&'a [Stem]),
+}
+
+impl<'a> ExportSelection<'a> {
+    fn stems(self) -> &'a [Stem] {
+        match self {
+            Self::All => &Stem::ALL,
+            Self::Selected(stems) => stems,
+        }
+    }
+
+    fn source_index(self, stem: Stem, names: &[String], stems_count: usize) -> Result<usize> {
+        let canonical = stem as usize;
+        let mut matching_indices = names
+            .iter()
+            .enumerate()
+            .filter(|(_, name)| name.eq_ignore_ascii_case(stem.as_str()))
+            .map(|(index, _)| index);
+
+        let index = match self {
+            // Preserve the positional fallback for existing split callers.
+            Self::All if names.is_empty() => Some(canonical),
+            Self::All => Some(
+                matching_indices
+                    .last()
+                    .unwrap_or(canonical.min(stems_count.saturating_sub(1))),
+            ),
+            Self::Selected(_) if names.is_empty() && stems_count == Stem::ALL.len() => {
+                Some(canonical)
+            }
+            Self::Selected(_) => {
+                let first = matching_indices.next();
+                if matching_indices.next().is_some() {
+                    return Err(anyhow::anyhow!(
+                        "Model manifest labels more than one output as '{}'",
+                        stem.as_str()
+                    )
+                    .into());
+                }
+                first
+            }
+        };
+        index.filter(|&index| index < stems_count).ok_or_else(|| {
+            anyhow::anyhow!("Model has no output for stem '{}'", stem.as_str()).into()
+        })
+    }
+}
 
 struct StemOutput {
     stem_idx: usize,
@@ -65,12 +113,24 @@ fn fill_stereo_window(
     }
 }
 
-fn build_output_paths(input_path: &str, output_dir: &Path) -> [PathBuf; 4] {
+fn build_output_paths(
+    input_path: &str,
+    output_dir: &Path,
+    stems: &[Stem],
+    named_range: Option<&Range<u64>>,
+) -> Vec<PathBuf> {
     let file_stem = Path::new(input_path)
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("output");
-    STEM_NAMES.map(|stem| output_dir.join(format!("{file_stem}_{stem}.wav")))
+    let prefix = match named_range {
+        Some(range) => format!("{file_stem}_frames-{}-{}", range.start, range.end),
+        None => file_stem.to_owned(),
+    };
+    stems
+        .iter()
+        .map(|stem| output_dir.join(format!("{prefix}_{}.wav", stem.as_str())))
+        .collect()
 }
 
 #[cfg(windows)]
@@ -152,37 +212,27 @@ fn publish_stems(finalized: Vec<TempPath>, destinations: &[PathBuf]) -> Result<(
 }
 
 fn build_stem_outputs(
+    export: ExportSelection<'_>,
     names: &[String],
     stems_count: usize,
     sample_rate: u32,
     staging_dir: &Path,
 ) -> Result<Vec<StemOutput>> {
-    let mut name_idx: HashMap<String, usize> = HashMap::new();
-    for (i, name) in names.iter().enumerate() {
-        name_idx.insert(name.to_lowercase(), i);
-    }
-
-    let get_idx = |key: &str, fallback: usize| -> usize {
-        name_idx
-            .get(key)
-            .copied()
-            .unwrap_or(fallback.min(stems_count.saturating_sub(1)))
-    };
-
     let mut builder = tempfile::Builder::new();
     builder.prefix("wav-");
     #[cfg(unix)]
     builder.permissions(fs::Permissions::from_mode(0o666));
 
-    STEM_NAMES
-        .into_iter()
-        .enumerate()
-        .map(|(idx, stem_name)| {
+    export
+        .stems()
+        .iter()
+        .map(|&stem| {
+            let stem_idx = export.source_index(stem, names, stems_count)?;
             let (file, staged_path) = builder.tempfile_in(staging_dir)?.into_parts();
             let writer = wav_writer_for_file(file, sample_rate, 2)?;
             Ok(StemOutput {
-                stem_idx: get_idx(stem_name, idx),
-                stem_name,
+                stem_idx,
+                stem_name: stem.as_str(),
                 writer,
                 staged_path,
             })
@@ -210,7 +260,7 @@ pub(crate) fn validate_manifest(manifest: &ModelManifest) -> Result<()> {
 }
 
 pub fn split_file(input_path: &str, opts: SplitOptions) -> Result<SplitResult> {
-    split_file_impl(input_path, opts, None)
+    split_all(input_path, None, opts)
 }
 
 /// Split a half-open range (`start..end`) in decoded source frames, before
@@ -225,10 +275,47 @@ pub fn split_file_range(
     range: Range<u64>,
     opts: SplitOptions,
 ) -> Result<SplitResult> {
-    if range.start >= range.end {
-        return Err(anyhow::anyhow!("Range start must be before its end").into());
+    split_all(input_path, Some(range), opts)
+}
+
+/// Export only the requested stems, in request order. Use `None` for the whole
+/// track, or a half-open range in decoded source frames as for [`split_file_range`].
+/// A ranged export adds `_frames-<start>-<end>` before the stem name.
+///
+/// Passing no stems, duplicate stems, or stems the model cannot identify is
+/// an error. Existing WAVs are never overwritten. The model still computes all
+/// of its stems in each contributing window; only selected WAVs are written.
+pub fn extract_file(
+    input_path: &str,
+    range: Option<Range<u64>>,
+    stems: &[Stem],
+    opts: SplitOptions,
+) -> Result<Vec<StemExport>> {
+    if stems.is_empty() {
+        return Err(anyhow::anyhow!("Select at least one stem").into());
     }
-    split_file_impl(input_path, opts, Some(range))
+    for (index, stem) in stems.iter().enumerate() {
+        if stems[..index].contains(stem) {
+            return Err(anyhow::anyhow!("Stem selected more than once: {}", stem.as_str()).into());
+        }
+    }
+    split_file_impl(input_path, opts, range, ExportSelection::Selected(stems))
+}
+
+fn split_all(
+    input_path: &str,
+    range: Option<Range<u64>>,
+    opts: SplitOptions,
+) -> Result<SplitResult> {
+    let exports = split_file_impl(input_path, opts, range, ExportSelection::All)?;
+    let [vocals, drums, bass, other] = <[StemExport; 4]>::try_from(exports)
+        .map_err(|_| anyhow::anyhow!("Expected four exported stems"))?;
+    Ok(SplitResult {
+        vocals_path: vocals.path,
+        drums_path: drums.path,
+        bass_path: bass.path,
+        other_path: other.path,
+    })
 }
 
 fn read_split_audio(input_path: &str) -> Result<AudioData> {
@@ -244,19 +331,36 @@ fn split_file_impl(
     input_path: &str,
     opts: SplitOptions,
     source_range: Option<Range<u64>>,
-) -> Result<SplitResult> {
+    export: ExportSelection<'_>,
+) -> Result<Vec<StemExport>> {
+    if source_range
+        .as_ref()
+        .is_some_and(|range| range.start >= range.end)
+    {
+        return Err(anyhow::anyhow!("Range start must be before its end").into());
+    }
     let output_dir = Path::new(&opts.output_dir);
     let output_root = std::path::absolute(if opts.output_dir.is_empty() {
         Path::new(".")
     } else {
         output_dir
     })?;
-    let output_paths = build_output_paths(input_path, output_dir);
-    ensure_targets_vacant(&build_output_paths(input_path, &output_root))?;
+    let named_range = match export {
+        ExportSelection::All => None,
+        ExportSelection::Selected(_) => source_range.as_ref(),
+    };
+    let stems = export.stems();
+    let output_paths = build_output_paths(input_path, output_dir, stems, named_range);
+    ensure_targets_vacant(&build_output_paths(
+        input_path,
+        &output_root,
+        stems,
+        named_range,
+    ))?;
 
-    // Reject out-of-bounds previews before resolving the model. Keep the
+    // Reject out-of-bounds ranges before resolving the model. Keep the
     // existing full split's initialization and progress stages in order.
-    let range_audio = if let Some(range) = source_range {
+    let range_audio = if let Some(range) = &source_range {
         let audio = read_split_audio(input_path)?;
         let frames = audio_frame_count(&audio.samples, audio.channels);
         if range.end > frames as u64 {
@@ -326,23 +430,12 @@ fn split_file_impl(
         );
     }
 
-    let names = if mf.stems.is_empty() {
-        vec![
-            "vocals".into(),
-            "drums".into(),
-            "bass".into(),
-            "other".into(),
-        ]
-    } else {
-        mf.stems.clone()
-    };
-
     fs::create_dir_all(&output_root)?;
     // Use extended-length paths for tempfile's native Windows rename without
     // asking a network share for the canonical names of its ancestors.
     #[cfg(windows)]
     let output_root = extended_windows_path(&output_root);
-    let destinations = build_output_paths(input_path, &output_root);
+    let destinations = build_output_paths(input_path, &output_root, stems, named_range);
     let mut staging_builder = tempfile::Builder::new();
     staging_builder.prefix(".stem-splitter-");
     #[cfg(unix)]
@@ -373,7 +466,13 @@ fn split_file_impl(
         let (stems_count, _, t_out) = (out.shape()[0], out.shape()[1], out.shape()[2]);
 
         if chunk_index == 0 {
-            stem_outputs = build_stem_outputs(&names, stems_count, mf.sample_rate, staging.path())?;
+            stem_outputs = build_stem_outputs(
+                export,
+                &mf.stems,
+                stems_count,
+                mf.sample_rate,
+                staging.path(),
+            )?;
         }
 
         let copy_start = selection.start.saturating_sub(pos);
@@ -408,8 +507,8 @@ fn split_file_impl(
         emit_split_progress(SplitProgress::Writing {
             stem: stem_output.stem_name.into(),
             done: idx + 1,
-            total: 4,
-            percent: (idx + 1) as f32 / 4.0 * 100.0,
+            total: stems.len(),
+            percent: (idx + 1) as f32 / stems.len() as f32 * 100.0,
         });
         stem_output.writer.finalize().map_err(anyhow::Error::from)?;
         finalized.push(stem_output.staged_path);
@@ -420,20 +519,49 @@ fn split_file_impl(
     drop(staging);
     emit_split_progress(SplitProgress::Finished);
 
-    let [vocals_path, drums_path, bass_path, other_path] =
-        output_paths.map(|path| path.to_string_lossy().into_owned());
-    Ok(SplitResult {
-        vocals_path,
-        drums_path,
-        bass_path,
-        other_path,
-    })
+    Ok(stems
+        .iter()
+        .copied()
+        .zip(output_paths)
+        .map(|(stem, path)| StemExport {
+            stem,
+            path: path.to_string_lossy().into_owned(),
+        })
+        .collect())
 }
 
 #[cfg(test)]
 mod export_tests {
     use super::*;
     use tempfile::NamedTempFile;
+
+    #[test]
+    fn extraction_validates_stem_selection_before_opening_input() {
+        for (stems, expected) in [
+            (&[][..], "Select at least one stem"),
+            (
+                &[Stem::Bass, Stem::Bass][..],
+                "Stem selected more than once: bass",
+            ),
+        ] {
+            let error = extract_file("does-not-exist.wav", None, stems, SplitOptions::default())
+                .unwrap_err();
+            assert_eq!(error.to_string(), expected);
+        }
+    }
+
+    #[test]
+    fn extraction_requires_an_unambiguous_model_stem() {
+        let selection = ExportSelection::Selected(&[Stem::Bass]);
+        let names = ["other", "Vocals", "drums", "BASS"].map(str::to_owned);
+        assert_eq!(selection.source_index(Stem::Bass, &names, 4).unwrap(), 3);
+        assert!(selection.source_index(Stem::Bass, &names, 3).is_err());
+        assert!(selection.source_index(Stem::Bass, &names[..3], 4).is_err());
+        let duplicate = ["other", "bass", "drums", "BASS"].map(str::to_owned);
+        assert!(selection.source_index(Stem::Bass, &duplicate, 4).is_err());
+        assert_eq!(selection.source_index(Stem::Bass, &[], 4).unwrap(), 2);
+        assert!(selection.source_index(Stem::Bass, &[], 3).is_err());
+    }
 
     #[cfg(windows)]
     #[test]
@@ -453,7 +581,7 @@ mod export_tests {
     #[test]
     fn racing_publishers_leave_one_complete_set() {
         let output_dir = tempfile::tempdir().unwrap();
-        let paths = build_output_paths("song.wav", output_dir.path());
+        let paths = build_output_paths("song.wav", output_dir.path(), &Stem::ALL, None);
         let stage = |bytes: &[u8]| {
             paths
                 .iter()
@@ -488,7 +616,7 @@ mod export_tests {
     #[test]
     fn dangling_output_symlink_counts_as_occupied() {
         let output_dir = tempfile::tempdir().unwrap();
-        let paths = build_output_paths("song.wav", output_dir.path());
+        let paths = build_output_paths("song.wav", output_dir.path(), &Stem::ALL, None);
         let missing = output_dir.path().join("missing");
         std::os::unix::fs::symlink(&missing, &paths[1]).unwrap();
         assert!(ensure_targets_vacant(&paths).is_err());
