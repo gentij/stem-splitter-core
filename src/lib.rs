@@ -23,12 +23,12 @@ pub mod io {
 }
 
 // Public API
-pub use crate::core::splitter::{split_file, split_file_range};
+pub use crate::core::splitter::{extract_file, split_file, split_file_range};
 pub use crate::io::progress::{
     set_download_progress_callback, set_split_progress_callback, SplitProgress,
 };
 pub use crate::model::model_manager::{ensure_model, refresh_model, ModelHandle};
-pub use crate::types::{AudioData, ModelManifest, SplitOptions, SplitResult};
+pub use crate::types::{AudioData, ModelManifest, SplitOptions, SplitResult, Stem, StemExport};
 
 pub fn prepare_model(model_name: &str, manifest_url_override: Option<&str>) -> error::Result<()> {
     let handle = ensure_model(model_name, manifest_url_override)?;

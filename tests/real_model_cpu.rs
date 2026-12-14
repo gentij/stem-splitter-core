@@ -2,8 +2,8 @@
 
 use std::{f64::consts::TAU, path::Path, process::Command, time::Instant};
 use stem_splitter_core::{
-    core::audio::write_audio, ensure_model, io::crypto::verify_sha256, split_file,
-    split_file_range, AudioData, SplitOptions, SplitResult,
+    core::audio::write_audio, ensure_model, extract_file, io::crypto::verify_sha256, split_file,
+    split_file_range, AudioData, SplitOptions, SplitResult, Stem,
 };
 
 const MANIFEST_URL: &str = "https://huggingface.co/gentij/htdemucs-ort/resolve/e658666494d741b77fdc0e95d223d541d3dc3a36/manifest.json";
@@ -368,4 +368,47 @@ fn real_model_cpu_range_matches_full_split_and_measures_warm_latency() {
         full_elapsed.as_secs_f64(),
         range_elapsed.as_secs_f64()
     );
+
+    // Exercise named, selective exports across an inference seam while the
+    // same model session is warm. Compare the short extraction byte-for-byte
+    // with the corresponding region of the already-produced full outputs.
+    let extract_start = HOP as u64 - 128;
+    let extract_end = HOP as u64 + 128;
+    let requested = [Stem::Other, Stem::Vocals];
+    let exports = extract_file(
+        input.to_str().unwrap(),
+        Some(extract_start..extract_end),
+        &requested,
+        options("timed-extract"),
+    )
+    .unwrap();
+    assert_eq!(
+        exports.iter().map(|export| export.stem).collect::<Vec<_>>(),
+        requested
+    );
+
+    let extract_frames = (extract_end - extract_start) as usize;
+    let full_start = extract_start as usize * 2;
+    let full_end = extract_end as usize * 2;
+    for (export, expected_stem) in exports.iter().zip([&full_pcm[3], &full_pcm[0]]) {
+        let extracted_pcm = read_stem(Path::new(&export.path), extract_frames);
+        assert_eq!(
+            extracted_pcm,
+            expected_stem[full_start..full_end],
+            "{} differs from its corresponding full output",
+            export.stem.as_str()
+        );
+    }
+
+    let mut extracted_names: Vec<_> = std::fs::read_dir(dir.path().join("timed-extract"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    extracted_names.sort();
+    let mut returned_names: Vec<_> = exports
+        .iter()
+        .map(|export| Path::new(&export.path).file_name().unwrap().to_owned())
+        .collect();
+    returned_names.sort();
+    assert_eq!(extracted_names, returned_names);
 }

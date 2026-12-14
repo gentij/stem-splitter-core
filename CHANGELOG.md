@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Export only selected stems from a whole track or a custom range with `extract_file`.
+
 ### Fixed
 - Stage and finalize all WAV stems before publishing them, and refuse to overwrite existing stem files.
 - Reuse the initialized engine for matching requests and reject attempts to switch models or execution settings in the same process.

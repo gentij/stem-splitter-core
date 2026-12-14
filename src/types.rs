@@ -32,6 +32,37 @@ pub struct SplitResult {
     pub other_path: String,
 }
 
+/// One of the four stem labels produced by the default model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Stem {
+    Vocals,
+    Drums,
+    Bass,
+    Other,
+}
+
+impl Stem {
+    /// Default model output order when its manifest does not label the outputs.
+    pub const ALL: [Self; 4] = [Self::Vocals, Self::Drums, Self::Bass, Self::Other];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Vocals => "vocals",
+            Self::Drums => "drums",
+            Self::Bass => "bass",
+            Self::Other => "other",
+        }
+    }
+}
+
+/// A requested stem and the path of its finalized WAV.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct StemExport {
+    pub stem: Stem,
+    pub path: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Artifact {
     pub file: String,

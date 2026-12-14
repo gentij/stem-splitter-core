@@ -221,6 +221,8 @@ finalized before any final filename is published. If publication fails, the
 splitter attempts to remove the files it published for that job. The four names
 are published individually, not as one filesystem transaction: a process crash
 during that step can leave a subset of complete WAVs and a `.stem-splitter-*` staging folder.
+Rollback uses the output paths, so don't replace files at those paths while an
+export is in progress.
 On Unix the staging directory is created with mode `0700`, and the final WAVs
 honor the usual umask. Staging can inherit access control lists from the output
 folder; choose a restricted output folder if other local users must not have access.
@@ -241,6 +243,36 @@ only samples inside the selection are written. Decoding and resampling still
 process the whole input, so they can affect preview latency on long tracks.
 Use a dedicated `output_dir` for previews: stem names and no-overwrite
 behavior are the same as for `split_file`.
+
+### `extract_file(input_path: &str, range: Option<Range<u64>>, stems: &[Stem], opts: SplitOptions) -> Result<Vec<StemExport>>`
+
+Export only the stems you want. Pass `None` to export from the whole track, or
+`Some(start..end)` for a selection in decoded source frames, just like
+`split_file_range`. This example exports only the drums from 10–25 seconds of
+a 48 kHz input:
+
+```rust
+use stem_splitter_core::{extract_file, SplitOptions, Stem};
+
+let exports = extract_file(
+    "song.wav",
+    Some(480_000..1_200_000),
+    &[Stem::Drums],
+    SplitOptions::default(),
+)?;
+```
+
+The result contains the stem label and WAV path for each request, in request
+order. This example writes `song_frames-480000-1200000_drums.wav`; whole-track
+exports keep the usual `<input_stem>_<stem>.wav` names. Empty or repeated stem
+selections are errors. Only requested files are checked and written, and
+existing files are never overwritten. All requested WAVs are finalized before
+any are published, with the same per-file publication and rollback behavior
+as `split_file`.
+
+Choosing a range can reduce inference work by skipping windows. Choosing
+fewer stems reduces the WAVs written, not the number of stems Demucs computes.
+The full input is still decoded and resampled.
 
 ### `SplitOptions`
 
@@ -282,10 +314,11 @@ pub struct SplitResult {
 
 Pre-loads and caches a model for faster subsequent splits.
 
-The process keeps one engine session. Repeating `prepare_model`, `split_file`, or `split_file_range`
-with the same model path, manifest, and execution settings reuses it. Start a
-new process to switch models, load a refreshed manifest, or change execution-provider
-or threading settings. Provider-cache reset and probing only happen on initialization.
+The process keeps one engine session. Repeating `prepare_model`, `split_file`,
+`split_file_range`, or `extract_file` with the same model path, manifest, and
+execution settings reuses it. Start a new process to switch models, load a
+refreshed manifest, or change execution-provider or threading settings.
+Provider-cache reset and probing only happen on initialization.
 
 **Parameters:**
 - `model_name`: Name of the model to prepare
