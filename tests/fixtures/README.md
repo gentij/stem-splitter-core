@@ -22,8 +22,11 @@ change and confirm it is intended before recording a new reference.
 The same test target also has an opt-in range check. It separates a 32-second
 synthetic clip and a 15-second range using the same warmed CPU engine, then
 compares each ranged stem sample against the corresponding full-split sample.
-It prints both elapsed times without asserting a speedup. To avoid running the
-golden test concurrently with the timing run:
+It also extracts just two stems across a window boundary, checks that only those
+WAVs were written, and compares their samples with the full split. The ranges
+use half-open decoded source frames. The test prints both elapsed times without
+asserting a speedup. To avoid running the golden test concurrently with the
+timing run:
 
 ```sh
 cargo test --locked --release --no-default-features --test real_model_cpu -- --ignored --test-threads 1 --nocapture

@@ -7,14 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.0]
+
 ### Added
-- Export only selected stems from a whole track or a custom range with `extract_file`.
+- Export only selected stems from a whole track or a custom range with the Rust `extract_file` API. Section filenames include both source-frame endpoints.
+- Split all four stems for a half-open source-frame range with the Rust `split_file_range` API.
+- Refresh verified models with `refresh_model`, or use `refresh_and_prepare_model` (`stem-splitter prepare --refresh`) to refresh and preload in a fresh process.
+
+### Changed
+- Reuse one initialized engine session for matching requests in a process.
+- Resample decoded input to the model rate before inference and preserve source timing in exported WAVs.
+- Stage and finalize WAVs before publication, refuse to overwrite existing destinations, and roll back files published by a failed export where possible.
+- Cache verified model manifests with their artifacts so prepared models can be used offline.
+- Report execution-provider registration and health accurately, with fallback when automatic candidates cannot create a usable session.
+- The current source declares Rust 1.89 as its minimum build toolchain; CI and release builds use Rust 1.98.
 
 ### Fixed
-- Stage and finalize all WAV stems before publishing them, and refuse to overwrite existing stem files.
-- Reuse the initialized engine for matching requests and reject attempts to switch models or execution settings in the same process.
-- Cache model manifests with verified artifacts so prepared models work offline. Use `prepare --refresh` to check for updates.
-- Resample input audio to the model's sample rate before splitting so exported stems retain the source's pitch and duration.
+- Preserve the previously verified cache entry when a model refresh fails.
+
+### Upgrading from 1.2
+- Exports no longer overwrite existing WAVs. For a repeat export, choose a new output directory or move the previous files first.
+- Start a new process to switch models or execution settings after the engine has initialized. Refreshing the on-disk cache does not replace a running engine.
+- Selected-stem extraction reduces files written, not inference work: the model still computes all of its stems for each contributing window.
+- A passing provider probe means the session is usable; it does not prove that every model node ran on an accelerator.
 
 ## [1.2.0] - 2026-04-13
 
@@ -98,7 +113,8 @@ This is a **major architectural change** moving from Python-based processing to 
 
 Earlier versions (< 1.0.0) used a Python-based approach and are not compatible with this release.
 
-[Unreleased]: https://github.com/gentij/stem-splitter-core/compare/v1.2.0...HEAD
+[Unreleased]: https://github.com/gentij/stem-splitter-core/compare/v1.3.0...HEAD
+[1.3.0]: https://github.com/gentij/stem-splitter-core/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/gentij/stem-splitter-core/releases/tag/v1.2.0
 [1.1.0]: https://github.com/gentij/stem-splitter-core/releases/tag/v1.1.0
 [1.0.0]: https://github.com/gentij/stem-splitter-core/releases/tag/v1.0.0
