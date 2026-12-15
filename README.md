@@ -38,35 +38,51 @@ Perfect for music production tools, DJ software, karaoke apps, or any applicatio
 ## 🔧 CLI & Distribution
 
 While `stem-splitter-core` is primarily a Rust library, this repository also provides a
-first-party CLI (`stem-splitter`) and prebuilt binaries for common platforms.
+first-party CLI (`stem-splitter`) and documentation for external platform packages.
 
 ### CLI
 
-The CLI is built on top of `stem-splitter-core` and exposes the same high-performance
-audio stem separation features via the command line.
+The CLI is built on top of `stem-splitter-core` and currently supports full four-stem
+splits (`split`), model preparation (`prepare`, including `--refresh`), and model
+listing (`list`). The selected-stem and ranged APIs are Rust-library APIs; the CLI
+does not expose those options.
 
 The CLI source lives in:
 
 src/bin/stem-splitter.rs
 
-### Prebuilt Binaries
+### Binary availability
 
-Prebuilt binaries are published with each GitHub release:
+The GitHub release workflow does not automatically attach compiled binary
+assets. For a source build, install Rust 1.98.0 (the version currently used by
+CI and release jobs; `ort` rc.11 requires the flat Cargo build layout) and use
+the Cargo commands below.
 
 https://github.com/gentij/stem-splitter-core/releases
 
-These binaries are suitable for:
-- Arch Linux (via AUR)
-- Debian / Ubuntu (manual install)
-- Any glibc-based Linux distribution
-
 ### Platform Packages
 
-- macOS: Homebrew
-- Arch Linux: AUR (`stem-splitter-bin`)
-- Linux (generic): tar.gz binary from GitHub Releases
+- macOS: external Homebrew formula
+- Arch Linux: external AUR package (`stem-splitter-bin`)
 
-See the `packaging/` directory for reference packaging files.
+These package channels are maintained outside this repository and may update
+independently. The files in `packaging/` are reference packaging files; they do
+not indicate that an artifact is attached to a GitHub release.
+
+### Installing the CLI from Cargo
+
+The first-party CLI is part of this Cargo package. To install the published
+crate from crates.io, run:
+
+```bash
+cargo install --locked stem-splitter-core --bin stem-splitter
+```
+
+To install the checkout you are developing instead, run:
+
+```bash
+cargo install --path . --bin stem-splitter
+```
 
 ---
 
@@ -76,16 +92,17 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-stem-splitter-core = "1.0.0"
+stem-splitter-core = "1.3.0"
 ```
 
 ### System Requirements
 
-- **Rust 1.89+**
+- **Rust 1.89+ to build the current source** (the crate's declared `rust-version`;
+  CI and release builds currently use Rust 1.98)
 - **~200MB disk space** for model storage (first run only)
 - **4GB+ RAM** recommended for processing
 
-No external dependencies or Python installation required!
+No Python runtime is required.
 
 ---
 
@@ -232,17 +249,20 @@ folder; choose a restricted output folder if other local users must not have acc
 Split only a section of an audio file. Pass `start..end` as decoded source
 frames (not interleaved samples), with `start` inclusive and `end` exclusive.
 For example, on a 48 kHz source, `480_000..1_200_000` selects 10–25 seconds.
-Endpoints are rounded independently to the nearest frame at the model rate
-(44.1 kHz), so the first output frame corresponds to the selected start.
-Empty, reversed, out-of-bounds, and selections that round to zero output
-frames are rejected.
+The source-frame bounds are checked exactly against the decoded frame count:
+`start` may be zero, `end` may equal the frame count, and `end` itself is not
+included. After validation, each endpoint is mapped independently to the nearest
+frame at the model rate (44.1 kHz), with an end-at-EOF selection ending at the
+decoded output boundary. Empty, reversed, out-of-bounds, and selections that
+map to zero output frames are rejected.
 
 Inference runs only the contributing windows on the original track's hop
 grid. Those windows keep the same surrounding audio they see in a full split;
 only samples inside the selection are written. Decoding and resampling still
 process the whole input, so they can affect preview latency on long tracks.
-Use a dedicated `output_dir` for previews: stem names and no-overwrite
-behavior are the same as for `split_file`.
+`split_file_range` uses the same filenames as `split_file`. To keep both a
+four-stem range and a full export, use separate output directories or use
+`extract_file` with `Stem::ALL` to get filenames that include the frame range.
 
 ### `extract_file(input_path: &str, range: Option<Range<u64>>, stems: &[Stem], opts: SplitOptions) -> Result<Vec<StemExport>>`
 
@@ -271,8 +291,9 @@ any are published, with the same per-file publication and rollback behavior
 as `split_file`.
 
 Choosing a range can reduce inference work by skipping windows. Choosing
-fewer stems reduces the WAVs written, not the number of stems Demucs computes.
-The full input is still decoded and resampled.
+fewer stems reduces the WAVs written, not the inference work: Demucs still
+computes all model stems for each contributing window. The full input is still
+decoded and resampled.
 
 ### `SplitOptions`
 
@@ -319,6 +340,8 @@ The process keeps one engine session. Repeating `prepare_model`, `split_file`,
 execution settings reuses it. Start a new process to switch models, load a
 refreshed manifest, or change execution-provider or threading settings.
 Provider-cache reset and probing only happen on initialization.
+`refresh_model` updates the disk cache but does not replace that process's
+loaded session; use a new process to load the refreshed model.
 
 **Parameters:**
 - `model_name`: Name of the model to prepare
@@ -334,6 +357,15 @@ Downloads and verifies a model, returning a handle with metadata.
 
 **Returns:**
 - `ModelHandle` containing the manifest and local path to the model
+
+### `refresh_model` and `refresh_and_prepare_model`
+
+`refresh_model` checks the remote manifest even when a verified local copy
+exists. If refresh fails, the previously verified model remains available.
+`refresh_and_prepare_model` also preloads the refreshed model and saves the
+new manifest only if preload succeeds. Use a fresh process for that operation
+after the engine has already been initialized; cache refresh does not replace
+an active engine.
 
 ### `set_download_progress_callback(callback: F)`
 
@@ -548,10 +580,9 @@ configured on the process-wide ONNX Runtime environment.
 
 A registered provider and a passing probe mean the session is usable, not that
 the provider ran any particular part of the model. Graph placement is not
-reported, and ONNX Runtime can still assign some or all nodes to CPU.
-
-In internal testing, the current runtime improvements delivered up to roughly
-40% faster end-to-end split times, depending on hardware, OS, and provider.
+reported, and ONNX Runtime can still assign some or all nodes to CPU. Provider
+diagnostics therefore report the selected/registered session provider, not a
+claim that every operation used hardware acceleration.
 
 ### Default Provider Order
 
@@ -635,7 +666,10 @@ A: The model (~200MB) is downloaded on first use. Subsequent runs are instant.
 A: Models are cached in your system's standard cache directory with SHA-256 verification for integrity.
 
 **Q: Can I use GPU acceleration?**  
-A: Yes. GPU acceleration is enabled by default. See `GPU Acceleration & Performance Tuning` for provider order, examples, and advanced controls.
+A: Auto mode tries the configured execution providers by platform and falls back
+when a candidate cannot create a usable session. A selected provider or passing
+probe does not prove that every operation ran on the GPU; see `GPU Acceleration &
+Performance Tuning` for provider order, diagnostics, and controls.
 
 Optional CoreML tuning (advanced, macOS):
 - `STEMMER_COREML_UNITS=all|gpu|ane|cpu`
@@ -679,9 +713,11 @@ Contributions are welcome! Please feel free to submit a Pull Request. For major 
 ### Development Setup
 
 1. Clone the repository
-2. Install Rust (1.89+): https://rustup.rs
+2. Install Rust 1.98.0 to match CI: https://rustup.rs
 3. Run `cargo build`
 4. Run tests: `cargo test`
+
+Maintainers: see the [release checklist](https://github.com/gentij/stem-splitter-core/blob/main/.github/RELEASING.md).
 
 ---
 

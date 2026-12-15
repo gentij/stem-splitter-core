@@ -10,6 +10,13 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  release-notes:
+    name: Release notes checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: scripts/release-notes.test.sh
+
   test:
     name: tests (stable • ${{ matrix.os }} • features=${{ matrix.features || 'default' }})
     runs-on: ${{ matrix.os }}

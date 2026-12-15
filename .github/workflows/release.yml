@@ -39,20 +39,54 @@ jobs:
         shell: pwsh
 
       - name: Build
-        run: cargo build --all --features "${{ matrix.features }}"
+        run: cargo build --locked --all --features "${{ matrix.features }}"
 
       - name: Test
         shell: bash
         run: |
           if [ -z "${{ matrix.features }}" ]; then
-            cargo test --all
+            cargo test --locked --all
           else
-            cargo test --all --features "${{ matrix.features }}"
+            cargo test --locked --all --features "${{ matrix.features }}"
           fi
+
+  prepare-release:
+    name: Validate release metadata
+    needs: test
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.metadata.outputs.version }}
+      notes: ${{ steps.metadata.outputs.notes }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Validate tag, package version, and release notes
+        id: metadata
+        run: |
+          TAG_VERSION=${GITHUB_REF#refs/tags/v}
+          if [[ ! "$TAG_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Error: Tag is not a stable semantic version: $TAG_VERSION"
+            exit 1
+          fi
+          CARGO_VERSION=$(grep '^version' Cargo.toml | head -1 | cut -d'"' -f2)
+          if [ "$TAG_VERSION" != "$CARGO_VERSION" ]; then
+            echo "Error: Tag version ($TAG_VERSION) doesn't match Cargo.toml version ($CARGO_VERSION)"
+            exit 1
+          fi
+          echo "version=$TAG_VERSION" >> "$GITHUB_OUTPUT"
+
+          delimiter="RELEASE_NOTES_$(date +%s%N)"
+          {
+            echo "notes<<$delimiter"
+            scripts/release-notes.sh CHANGELOG.md "$TAG_VERSION"
+            echo "$delimiter"
+          } >> "$GITHUB_OUTPUT"
+          echo "Validated release metadata for v$TAG_VERSION"
 
   publish:
     name: Publish to crates.io
-    needs: test
+    needs: prepare-release
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -61,30 +95,16 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@1.98.0
 
-      - name: Verify version matches tag
-        run: |
-          TAG_VERSION=${GITHUB_REF#refs/tags/v}
-          CARGO_VERSION=$(grep '^version' Cargo.toml | head -1 | cut -d'"' -f2)
-          if [ "$TAG_VERSION" != "$CARGO_VERSION" ]; then
-            echo "Error: Tag version ($TAG_VERSION) doesn't match Cargo.toml version ($CARGO_VERSION)"
-            exit 1
-          fi
-          echo "Version check passed: $TAG_VERSION"
-
+      # A failed publish fails this job and prevents GitHub release creation.
+      # Rerun only after independently confirming whether crates.io accepted it.
       - name: Publish to crates.io
-        run: cargo publish --token ${{ secrets.CARGO_REGISTRY_TOKEN }}
-        continue-on-error: true
-        id: publish
-
-      - name: Check if already published
-        if: steps.publish.outcome == 'failure'
-        run: |
-          echo "⚠️ Publish failed - version might already exist on crates.io"
-          echo "Continuing with GitHub release creation..."
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: cargo publish --locked --token "$CARGO_REGISTRY_TOKEN"
 
   github-release:
     name: Create GitHub Release
-    needs: publish
+    needs: [prepare-release, publish]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -92,35 +112,10 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Extract version from tag
-        id: version
-        run: echo "VERSION=${GITHUB_REF#refs/tags/v}" >> $GITHUB_OUTPUT
-
       - name: Create Release
         uses: softprops/action-gh-release@v1
         with:
-          name: Release v${{ steps.version.outputs.VERSION }}
-          body: |
-            ## 🎉 stem-splitter-core v${{ steps.version.outputs.VERSION }}
-
-            ### Changes
-            - Improve acceleration reliability with better execution-provider selection, health checks, and CPU fallback
-            - Add `XNNPACK` as an additional accelerated fallback alongside CUDA, CoreML, DirectML, and oneDNN
-            - Reduce end-to-end split time with streaming stem writes, reused hot-path buffers, and lower post-processing overhead
-            - Add advanced tuning controls for provider selection, CoreML, ONNX Runtime threading, and performance diagnostics
-
-            ### Performance
-            - Up to ~40% faster end-to-end split times in internal testing, depending on hardware and provider
-
-            ### Installation
-            ```toml
-            [dependencies]
-            stem-splitter-core = "${{ steps.version.outputs.VERSION }}"
-            ```
-
-            ### Links
-            - 📦 https://crates.io/crates/stem-splitter-core
-            - 📚 https://docs.rs/stem-splitter-core
-            - 🤗 https://huggingface.co/gentij/htdemucs-ort
+          name: Release v${{ needs.prepare-release.outputs.version }}
+          body: ${{ needs.prepare-release.outputs.notes }}
           draft: false
           prerelease: false
