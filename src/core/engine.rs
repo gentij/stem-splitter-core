@@ -981,10 +981,15 @@ mod preload_tests {
 mod runtime_policy_tests {
     use super::*;
 
+    // These tests bypass the engine's serialized preload and create short-lived
+    // ORT environments. Keep setup and teardown from racing each other.
+    static REGISTRATION_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     fn select_with_registration_failures(
         forced: Option<&str>,
         attempts: &mut Vec<ep::EpKind>,
-    ) -> Result<ep::SelectedSession> {
+    ) -> Result<ep::EpKind> {
+        let _guard = REGISTRATION_TEST_LOCK.lock().unwrap();
         let attempts = std::cell::RefCell::new(attempts);
         // ONNX IR 8 / opset 13: one float[1] Identity from x to y. A valid CPU
         // model is essential: swallowing the EP error used to load it successfully.
@@ -1021,6 +1026,8 @@ mod runtime_policy_tests {
             },
             |_| panic!("failed registrations must not reach the probe"),
         )
+        // Drop the selected session before releasing the test lock.
+        .map(|selected| selected.kind)
     }
 
     #[test]
@@ -1038,8 +1045,8 @@ mod runtime_policy_tests {
     #[test]
     fn auto_registration_failures_try_remaining_candidates_and_then_cpu() {
         let mut attempts = Vec::new();
-        let selected = select_with_registration_failures(None, &mut attempts).unwrap();
-        assert_eq!(selected.kind, ep::EpKind::Cpu);
+        let kind = select_with_registration_failures(None, &mut attempts).unwrap();
+        assert_eq!(kind, ep::EpKind::Cpu);
         assert_eq!(
             attempts,
             [
