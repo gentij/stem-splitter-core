@@ -14,6 +14,10 @@ categories = ["multimedia::audio", "science"]
 authors = ["Gentrit Jashari gentijashari5@gmail.com"]
 include = [
   "/src/**/*.rs",
+  "/examples/**/*.rs",
+  "/tests/**/*.rs",
+  "/tests/fixtures/*.json",
+  "/tests/fixtures/README.md",
   "/models/registry.json",
   "/README.md",
   "/CHANGELOG.md",
